@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -253,13 +254,29 @@ func foldASCII(r rune) rune {
 }
 
 // BucketCounts performs one left-to-right pass over Unicode code points.
+//
+// Malformed UTF-8 sequences are replaced with U+FFFD before counting. Use
+// BucketCountsStrict when malformed input must be rejected instead.
 func BucketCounts(text string) (Counts, error) {
+	return bucketCounts(text, false)
+}
+
+// BucketCountsStrict performs one left-to-right pass over Unicode code points,
+// rejecting malformed UTF-8 with ErrInvalidUTF8.
+func BucketCountsStrict(text string) (Counts, error) {
+	return bucketCounts(text, true)
+}
+
+func bucketCounts(text string, strictUTF8 bool) (Counts, error) {
+	if !utf8.ValidString(text) {
+		if strictUTF8 {
+			return Counts{}, ErrInvalidUTF8
+		}
+		text = strings.ToValidUTF8(text, "\uFFFD")
+	}
 	var c Counts
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
-		if r == utf8.RuneError && size == 1 {
-			return Counts{}, ErrInvalidUTF8
-		}
 		if isSpace(r) {
 			j := i
 			for j < len(text) {
@@ -610,7 +627,20 @@ func EstimateCounts(c Counts, opts Options) (int64, error) {
 }
 
 // Estimate returns an estimated token count for text.
+//
+// Malformed UTF-8 sequences are replaced with U+FFFD before counting. Use
+// EstimateStrict when malformed input must be rejected instead.
 func Estimate(text string, opts Options) (int64, error) {
+	return estimate(text, opts, false)
+}
+
+// EstimateStrict returns an estimated token count for text, rejecting malformed
+// UTF-8 with ErrInvalidUTF8.
+func EstimateStrict(text string, opts Options) (int64, error) {
+	return estimate(text, opts, true)
+}
+
+func estimate(text string, opts Options, strictUTF8 bool) (int64, error) {
 	if text == "" {
 		return 0, nil
 	}
@@ -618,7 +648,7 @@ func Estimate(text string, opts Options) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	c, err := BucketCounts(text)
+	c, err := bucketCounts(text, strictUTF8)
 	if err != nil {
 		return 0, err
 	}

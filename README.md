@@ -86,7 +86,10 @@ if err != nil {
 }
 ```
 
-`Estimate` and `BucketCounts` reject invalid UTF-8 with `ErrInvalidUTF8`.
+`Estimate` and `BucketCounts` replace malformed UTF-8 sequences with U+FFFD before
+counting, so byte streams with invalid UTF-8 remain usable. To reject them instead,
+use `EstimateStrict`, `BucketCountsStrict`, or pass
+`--strict-utf8` to the CLI; strict mode returns `ErrInvalidUTF8`.
 
 ### Estimate image tokens
 

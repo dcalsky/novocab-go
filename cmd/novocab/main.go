@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	novocab "novocab-go"
+	novocab "github.com/dcalsky/novocab-go"
 )
 
 func main() {
@@ -22,6 +22,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(generation, "g", "", "text tokenizer or image generation (shorthand)")
 	profile := fs.String("profile", "default", "coefficient profile: default or multilingual")
 	splitCJK := fs.Bool("split-cjk-punct", false, "price CJK punctuation separately")
+	strictUTF8 := fs.Bool("strict-utf8", false, "reject malformed UTF-8 instead of replacing it")
 	buckets := fs.Bool("buckets", false, "print raw counters to stderr")
 	image := fs.String("image", "", "price one image with dimensions WxH")
 	if err := fs.Parse(args); err != nil {
@@ -66,7 +67,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		SplitCJKPunct: *splitCJK,
 	}
 	if *buckets {
-		counts, err := novocab.BucketCounts(string(data))
+		var counts novocab.Counts
+		if *strictUTF8 {
+			counts, err = novocab.BucketCountsStrict(string(data))
+		} else {
+			counts, err = novocab.BucketCounts(string(data))
+		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 2
@@ -82,7 +88,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	value, err := novocab.Estimate(string(data), opts)
+	var value int64
+	if *strictUTF8 {
+		value, err = novocab.EstimateStrict(string(data), opts)
+	} else {
+		value, err = novocab.Estimate(string(data), opts)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2

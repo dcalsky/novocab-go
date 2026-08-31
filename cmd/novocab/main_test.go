@@ -32,6 +32,22 @@ func TestRunTextFromFileWithBuckets(t *testing.T) {
 	}
 }
 
+func TestRunInvalidUTF8Compatibility(t *testing.T) {
+	input := []byte{'h', 'i', 0xff}
+	var stdout, stderr bytes.Buffer
+	code := run(nil, bytes.NewReader(input), &stdout, &stderr)
+	if code != 0 || stdout.Len() == 0 || stderr.Len() != 0 {
+		t.Fatalf("default: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--strict-utf8"}, bytes.NewReader(input), &stdout, &stderr)
+	if code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "not valid UTF-8") {
+		t.Fatalf("strict: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestRunImageAndErrors(t *testing.T) {
 	tests := []struct {
 		args     []string

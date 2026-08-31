@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"unicode/utf8"
 )
 
 func TestBucketCountsReferenceCases(t *testing.T) {
@@ -192,11 +191,11 @@ func TestErrorsDefaultsAndCounterOrder(t *testing.T) {
 	if len(Generations()) != 5 || len(Profiles()) != 2 || len(ImageGenerations()) != 11 {
 		t.Fatal("supported-value lists are incomplete")
 	}
-	if _, err := BucketCounts(string([]byte{0xff})); !errors.Is(err, ErrInvalidUTF8) {
-		t.Fatalf("invalid UTF-8: got %v", err)
+	if _, err := BucketCountsStrict(string([]byte{0xff})); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("strict invalid UTF-8: got %v", err)
 	}
-	if _, err := Estimate(string([]byte{0xff}), Options{}); !errors.Is(err, ErrInvalidUTF8) {
-		t.Fatalf("Estimate invalid UTF-8: got %v", err)
+	if _, err := EstimateStrict(string([]byte{0xff}), Options{}); !errors.Is(err, ErrInvalidUTF8) {
+		t.Fatalf("strict Estimate invalid UTF-8: got %v", err)
 	}
 	if _, err := Estimate("x", Options{Generation: "unknown"}); err == nil {
 		t.Fatal("unknown generation accepted")
@@ -218,7 +217,7 @@ func TestErrorsDefaultsAndCounterOrder(t *testing.T) {
 	}
 }
 
-func TestBucketCountsInvalidUTF8Positions(t *testing.T) {
+func TestInvalidUTF8Compatibility(t *testing.T) {
 	tests := [][]byte{
 		{0xff},
 		{'h', 'e', 'l', 'l', 'o', 0xff},
@@ -228,12 +227,26 @@ func TestBucketCountsInvalidUTF8Positions(t *testing.T) {
 		append([]byte("你好"), 0xff),
 	}
 	for _, data := range tests {
-		got, err := BucketCounts(string(data))
-		if !errors.Is(err, ErrInvalidUTF8) {
-			t.Errorf("%x: got error %v", data, err)
+		text := string(data)
+		replaced := strings.ToValidUTF8(text, "\uFFFD")
+		want, err := BucketCounts(replaced)
+		if err != nil {
+			t.Fatalf("replacement input %x: %v", data, err)
 		}
-		if got != (Counts{}) {
-			t.Errorf("%x: partial counts leaked: %+v", data, got)
+		got, err := BucketCounts(text)
+		if err != nil || got != want {
+			t.Errorf("%x: got %+v, %v; want %+v, nil", data, got, err, want)
+		}
+		if _, err := BucketCountsStrict(text); !errors.Is(err, ErrInvalidUTF8) {
+			t.Errorf("%x: strict count error = %v, want ErrInvalidUTF8", data, err)
+		}
+		wantTokens, err := Estimate(replaced, Options{})
+		if err != nil {
+			t.Fatalf("replacement estimate %x: %v", data, err)
+		}
+		gotTokens, err := Estimate(text, Options{})
+		if err != nil || gotTokens != wantTokens {
+			t.Errorf("%x: estimate got %d, %v; want %d, nil", data, gotTokens, err, wantTokens)
 		}
 	}
 	if _, err := BucketCounts("valid replacement: \uFFFD"); err != nil {
@@ -286,12 +299,6 @@ func FuzzEstimate(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, text string) {
 		value, err := Estimate(text, Options{})
-		if !utf8.ValidString(text) {
-			if !errors.Is(err, ErrInvalidUTF8) {
-				t.Fatalf("invalid UTF-8 returned %v", err)
-			}
-			return
-		}
 		if err != nil {
 			t.Fatal(err)
 		}
