@@ -1,0 +1,68 @@
+{
+  "fetched_on": "2026-08-31",
+  "documents": [
+    {
+      "file": "go-readme.md",
+      "source": "https://raw.githubusercontent.com/golang/go/603439a1c6f2d37c7f02e246342847056ed04c21/README.md",
+      "repository": "https://github.com/golang/go",
+      "commit": "603439a1c6f2d37c7f02e246342847056ed04c21",
+      "license": "BSD-3-Clause",
+      "sha256": "8247b7c5de1e74854aac1a08aa5894444d1d33b4045c70d5cc3367ad0e25c3f3",
+      "bytes": 1454
+    },
+    {
+      "file": "kubernetes-api-concepts-en.md",
+      "source": "https://raw.githubusercontent.com/kubernetes/website/927638f43ff9f0cd3daeb876d66e5fed3790f977/content/en/docs/reference/using-api/api-concepts.md",
+      "repository": "https://github.com/kubernetes/website",
+      "commit": "927638f43ff9f0cd3daeb876d66e5fed3790f977",
+      "license": "CC-BY-4.0",
+      "sha256": "5bafa029a965f06eabee03ccc1e89fae9d527c6f258823e77aaa45e00d99b08a",
+      "bytes": 81209
+    },
+    {
+      "file": "kubernetes-overview-fr.md",
+      "source": "https://raw.githubusercontent.com/kubernetes/website/927638f43ff9f0cd3daeb876d66e5fed3790f977/content/fr/docs/concepts/overview/_index.md",
+      "repository": "https://github.com/kubernetes/website",
+      "commit": "927638f43ff9f0cd3daeb876d66e5fed3790f977",
+      "license": "CC-BY-4.0",
+      "sha256": "1f468b8a03fab6ad13606b1430c2d9b037349b979c56b8329b9c5d94269cf621",
+      "bytes": 12401
+    },
+    {
+      "file": "kubernetes-overview-hi.md",
+      "source": "https://raw.githubusercontent.com/kubernetes/website/927638f43ff9f0cd3daeb876d66e5fed3790f977/content/hi/docs/concepts/overview/_index.md",
+      "repository": "https://github.com/kubernetes/website",
+      "commit": "927638f43ff9f0cd3daeb876d66e5fed3790f977",
+      "license": "CC-BY-4.0",
+      "sha256": "fb9d500cc3572af443b7bccbd5b401afe27d582619c71a77feb85dc31c16fc24",
+      "bytes": 25491
+    },
+    {
+      "file": "kubernetes-overview-ko.md",
+      "source": "https://raw.githubusercontent.com/kubernetes/website/927638f43ff9f0cd3daeb876d66e5fed3790f977/content/ko/docs/concepts/overview/_index.md",
+      "repository": "https://github.com/kubernetes/website",
+      "commit": "927638f43ff9f0cd3daeb876d66e5fed3790f977",
+      "license": "CC-BY-4.0",
+      "sha256": "69eb6d67ed6a1d10c4a137d5469c683f3ba4dd706dc7f9ecb1ea235088cbf99d",
+      "bytes": 12651
+    },
+    {
+      "file": "kubernetes-overview-zh-cn.md",
+      "source": "https://raw.githubusercontent.com/kubernetes/website/927638f43ff9f0cd3daeb876d66e5fed3790f977/content/zh-cn/docs/concepts/overview/_index.md",
+      "repository": "https://github.com/kubernetes/website",
+      "commit": "927638f43ff9f0cd3daeb876d66e5fed3790f977",
+      "license": "CC-BY-4.0",
+      "sha256": "77c3f05630ff4242a3928269fe6124d7e7728f041748b3bfd71d2ed30a69130a",
+      "bytes": 20455
+    },
+    {
+      "file": "kubernetes-security-ja.md",
+      "source": "https://raw.githubusercontent.com/kubernetes/website/927638f43ff9f0cd3daeb876d66e5fed3790f977/content/ja/docs/concepts/security/overview.md",
+      "repository": "https://github.com/kubernetes/website",
+      "commit": "927638f43ff9f0cd3daeb876d66e5fed3790f977",
+      "license": "CC-BY-4.0",
+      "sha256": "08b37a6fa5a6dd3be97345939adc03715f45626a510716d61e3904f010f9b874",
+      "bytes": 12331
+    }
+  ]
+}
