@@ -24,11 +24,17 @@ func TestRunTextFromFileWithBuckets(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"--buckets", path}, strings.NewReader("ignored"), &stdout, &stderr)
-	if code != 0 || stdout.String() != "7\n" {
+	if code != 0 || stdout.String() != "8\n" {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "cjk\t4\n") || !strings.Contains(stderr.String(), "cjkPunct\t2\n") {
-		t.Fatalf("missing bucket output: %q", stderr.String())
+	lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
+	if len(lines) != 62 {
+		t.Fatalf("expected 62 bucket lines, got %d", len(lines))
+	}
+	for _, want := range []string{"cjk\t4\n", "cjkPunct\t2\n", "cjkRuns\t1\n", "fullwidth\t1\n", "cjkPunctStd\t1\n", "hangNoSpace\t0\n"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("missing bucket output %q in:\n%s", want, stderr.String())
+		}
 	}
 }
 
@@ -56,7 +62,10 @@ func TestRunImageAndErrors(t *testing.T) {
 	}{
 		{[]string{"--image", "1170x2532", "-g", "openai"}, 0, "2304\n"},
 		{[]string{"--image", "bad"}, 2, ""},
+		{[]string{"--image", "100x100", "extra.txt"}, 2, ""},
 		{[]string{"-g", "unknown"}, 2, ""},
+		{[]string{"--profile", "multilingual"}, 2, ""},
+		{[]string{"--split-cjk-punct"}, 2, ""},
 		{[]string{"a", "b"}, 2, ""},
 	}
 	for _, tt := range tests {

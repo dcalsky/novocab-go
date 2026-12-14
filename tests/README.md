@@ -7,8 +7,8 @@ Authors and contributors under CC BY 4.0; the Go README is attributed to The Go
 Authors under the repository's BSD-style license.
 
 `reference/novocab.py` is the upstream MIT-licensed Python implementation at
-commit `3fc5d196045ea8d742d0db4148d1b08e5fa76fad`, SHA-256
-`41dcf7afcd06afc25feadf334e41d7a80c2fa1d9ed52d0933229758c93a29fc1`.
+commit `064026432bf5b96882b1e4c3933da0a1f1b9740f`, SHA-256
+`66e125cde7d5ce0f71b6ee58486449ccfdb0f581e2abe853b060423ba5583fbe`.
 
 Run the cross-language comparison directly:
 
@@ -25,6 +25,5 @@ It is also part of the normal Go test suite:
 go test ./...
 ```
 
-The test verifies corpus integrity, then compares all 24 raw counters and all
-20 combinations of five tokenizer generations, two coefficient profiles and
-the CJK-punctuation split switch for every document.
+The test verifies corpus integrity, then compares all 62 raw counters (including
+exact bucket ordering) and all five tokenizer generations for every document.

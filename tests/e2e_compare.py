@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
 DOCS = TESTS / "docs"
 REFERENCE = TESTS / "reference" / "novocab.py"
-REFERENCE_SHA256 = "41dcf7afcd06afc25feadf334e41d7a80c2fa1d9ed52d0933229758c93a29fc1"
+REFERENCE_SHA256 = "66e125cde7d5ce0f71b6ee58486449ccfdb0f581e2abe853b060423ba5583fbe"
 
 
 def load_reference():
@@ -83,11 +83,11 @@ def run_go(binary: Path, arguments: list[str]) -> subprocess.CompletedProcess[st
     )
 
 
-def parse_counts(stderr: str) -> dict[str, int]:
-    counts = {}
+def parse_counts(stderr: str) -> list[tuple[str, int]]:
+    counts = []
     for line in stderr.splitlines():
         name, value = line.split("\t", 1)
-        counts[name] = int(value)
+        counts.append((name, int(value)))
     return counts
 
 
@@ -105,7 +105,12 @@ def compare(binary: Path, quiet: bool) -> int:
 
         python_counts = reference.bucket_counts(text)
         go_bucket_run = run_go(binary, ["--buckets", str(path)])
-        go_counts = parse_counts(go_bucket_run.stderr)
+        go_items = parse_counts(go_bucket_run.stderr)
+        go_names = [name for name, _ in go_items]
+        py_names = list(python_counts.keys())
+        if go_names != py_names:
+            differences.append(f"{path.name}: bucket names/order differ: Go={go_names} vs Python={py_names}")
+        go_counts = dict(go_items)
         for name, expected in python_counts.items():
             checks += 1
             actual = go_counts.get(name)
@@ -113,38 +118,23 @@ def compare(binary: Path, quiet: bool) -> int:
                 differences.append(
                     f"{path.name}: bucket {name}: Python={expected}, Go={actual}"
                 )
-        unexpected = sorted(set(go_counts) - set(python_counts))
-        if unexpected:
-            differences.append(f"{path.name}: unexpected Go buckets: {unexpected}")
 
         document_results = {}
-        for profile in ("default", "multilingual"):
-            for split_cjk in (False, True):
-                for generation in reference.GENERATIONS:
-                    arguments = ["-g", generation, "--profile", profile]
-                    if split_cjk:
-                        arguments.append("--split-cjk-punct")
-                    arguments.append(str(path))
-                    actual = int(run_go(binary, arguments).stdout.strip())
-                    expected = reference.estimate(
-                        text,
-                        generation,
-                        split_cjk_punct=split_cjk,
-                        profile=profile,
-                    )
-                    checks += 1
-                    if actual != expected:
-                        differences.append(
-                            f"{path.name}: generation={generation}, profile={profile}, "
-                            f"split_cjk={split_cjk}: Python={expected}, Go={actual}"
-                        )
-                    document_results[(profile, split_cjk, generation)] = actual
+        for generation in reference.GENERATIONS:
+            actual = int(run_go(binary, ["-g", generation, str(path)]).stdout.strip())
+            expected = reference.estimate(text, generation)
+            checks += 1
+            if actual != expected:
+                differences.append(
+                    f"{path.name}: generation={generation}: Python={expected}, Go={actual}"
+                )
+            document_results[generation] = actual
 
         if not quiet:
             print(
                 f"{path.name}: bytes={entry['bytes']}, codepoints={len(text)}, "
-                f"claude={document_results[('default', False, 'claude')]}, "
-                f"o200k={document_results[('default', False, 'o200k')]}"
+                f"claude={document_results['claude']}, "
+                f"o200k={document_results['o200k']}"
             )
 
     if differences:
