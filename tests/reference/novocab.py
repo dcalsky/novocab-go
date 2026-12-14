@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """novocab: token-count estimation without a tokenizer.
 
-Twenty-two character-class counters, plus a twenty-third the multilingual profile
-prices, one left-to-right pass over the code points of a string, and a coefficient
-table with one column per tokenizer generation.
+One left-to-right pass over the code points of a string fills 62 counters, and a
+coefficient table with one column per tokenizer generation prices them. The CJK
+punctuation counter is priced at the Han rate, so each column holds 61 floats.
 
     tokens = max(1, round(sum(count[bucket] * coefficient[bucket])))
 
@@ -28,10 +28,8 @@ import sys
 import unicodedata
 
 __all__ = ["bucket_counts", "estimate", "estimate_image_tokens", "COEFFICIENTS",
-           "CJK_PUNCT_COEFFICIENTS", "MULTILINGUAL_COEFFICIENTS", "PROFILES",
-           "LAT_MARKERS", "GENERATIONS", "IMAGE_SPECS",
-           "IMAGE_GENERATIONS", "PROVENANCE", "MULTILINGUAL_PROVENANCE",
-           "IMAGE_PROVENANCE"]
+           "MARKERS", "GENERATIONS", "IMAGE_SPECS",
+           "IMAGE_GENERATIONS", "PROVENANCE", "IMAGE_PROVENANCE"]
 
 
 # --- code-point classes -----------------------------------------------------
@@ -45,18 +43,19 @@ R_CJK: list[tuple[int, int]] = [
     (0xA000, 0xA4CF), (0xAC00, 0xD7AF), (0xF900, 0xFAFF), (0x20000, 0x2FA1F),
 ]
 R_KANA: list[tuple[int, int]] = [(0x3040, 0x30FF), (0x31F0, 0x31FF)]
+# Hangul compatibility Jamo and Hangul syllables. Conjoining Jamo (U+1100-11FF) are not
+# in this class; they are letters below U+2000 and so fall to the Latin-class word rule.
 R_HANG: list[tuple[int, int]] = [(0x3130, 0x318F), (0xAC00, 0xD7AF)]
 
-# CJK punctuation and fullwidth forms. Priced with Han by default; the optional
-# 23rd bucket splits them apart.
+# CJK punctuation and fullwidth forms. Counted in their own `cjkPunct` counter and
+# priced at the Han rate: estimate() charges `cjk + cjkPunct` with the one `cjk` float.
+# U+3000 IDEOGRAPHIC SPACE is also in R_SPACE, and the whitespace rule runs first.
 R_CJK_PUNCT: list[tuple[int, int]] = [
     (0x3000, 0x303F), (0xFE30, 0xFE4F), (0xFF00, 0xFFEF),
 ]
 
 R_CYRILLIC: list[tuple[int, int]] = [(0x0400, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F)]
-# Arabic and Hebrew are priced apart. Pooling the two abjads was measured as two
-# scripts pulling opposite ways inside one coefficient: on cl100k Arabic ran +25.3%
-# biased against Hebrew's -12.9%.
+# Arabic and Hebrew are separate classes with separate prices.
 R_ARABIC: list[tuple[int, int]] = [
     (0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF),
     (0xFB50, 0xFDFF), (0xFE70, 0xFEFF),
@@ -68,15 +67,15 @@ R_DEVANAGARI: list[tuple[int, int]] = [(0x0900, 0x097F), (0xA8E0, 0xA8FF)]
 
 # Latin letters outside ASCII, counted as a surcharge: an accented letter still
 # belongs to its word and still counts toward that word's length bin, and it
-# additionally scores here.
+# additionally scores in `latacc`.
 R_LATIN_ACCENTED: list[tuple[int, int]] = [
     (0x00C0, 0x00FF), (0x0100, 0x017F), (0x0180, 0x024F), (0x1E00, 0x1EFF),
 ]
 
 # Every ASCII punctuation and symbol character except U+0027 APOSTROPHE, which is
-# the gap between the first two ranges. The apostrophe is excluded because it lives
-# inside English words instead of between them; folding it in would make every
-# contraction read as a punctuation boundary.
+# the gap between the first two ranges. The apostrophe lives inside English words
+# instead of between them, so it is priced on its own (`apostrophe`) and never
+# joins or breaks a punctuation run.
 R_PUNCT_RUN: list[tuple[int, int]] = [
     (0x0021, 0x0026), (0x0028, 0x002F), (0x003A, 0x0040),
     (0x005B, 0x0060), (0x007B, 0x007E),
@@ -99,6 +98,9 @@ R_DIGIT: list[tuple[int, int]] = [(0x0030, 0x0039), (0x0660, 0x0669), (0x06F0, 0
 
 ZWJ = 0x200D
 NEWLINE = 0x000A
+# The R_SPACE code points that break a line. Every other R_SPACE code point is a
+# horizontal space, which is what `hangNoSpace` looks for before a Hangul run.
+_LINE_BREAKS = (0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0x2028, 0x2029)
 
 
 def in_ranges(cp: int, ranges: list[tuple[int, int]]) -> bool:
@@ -111,9 +113,9 @@ def in_ranges(cp: int, ranges: list[tuple[int, int]]) -> bool:
 def script_of(cp: int) -> str | None:
     """The script class that breaks a word run.
 
-    Eight classes, not four. Greek, Thai and Devanagari share one coefficient and
-    are still three distinct classes here, because a Greek run followed by a Thai
-    run has to count as two words. None means Latin or uncategorised.
+    Eight classes. Greek, Thai and Devanagari share one coefficient and are still
+    three distinct classes here, because a Greek run followed by a Thai run has to
+    count as two words. None means Latin or uncategorised.
     """
     if in_ranges(cp, R_CJK):
         return "cjk"
@@ -143,60 +145,107 @@ def _is_upper(ch: str) -> bool:
 
 
 def _is_mark(ch: str) -> bool:
-    # General category Mn only. Adding Mc was tested and is worse: Thai goes from
-    # 4.7% to 16.2% error.
+    # General category Mn only. Spacing marks (Mc) are not marks here; they fall
+    # through to the later rules like any other code point of their category.
     return unicodedata.category(ch) == "Mn"
 
 
+def _after_space(cps: list[int], j: int) -> bool:
+    """True when the code point before index j is a horizontal space: in R_SPACE and
+    not a line break. The start of the text is not a space."""
+    if j == 0:
+        return False
+    cp = cps[j - 1]
+    return cp not in _LINE_BREAKS and in_ranges(cp, R_SPACE)
+
+
+# The buckets, in the order bucket_counts() returns them. Every bucket except
+# `cjkPunct` has its own float in each column of COEFFICIENTS; `cjkPunct` is priced
+# with the `cjk` float.
+#
+#   ws nl wsChars indent        whitespace runs, newlines in them, their code points,
+#                               runs that carry on past their last newline
+#   cjk kana hang               Han, kana and Hangul code points
+#   cjkPunct fullwidth          CJK punctuation code points; the U+FF00-FFEF and the
+#   cjkPunctStd                 U+3000-303F subsets of them
+#   cjkRuns                     maximal runs of CJK and CJK punctuation code points
+#   hangNoSpace                 maximal Hangul runs not preceded by a horizontal space
+#   mark                        combining marks (general category Mn)
+#   num                         digit groups of at most three
+#   cyr arb heb other           letters of Cyrillic, Arabic, Hebrew, and Greek/Thai/
+#                               Devanagari words
+#   arbWords                    Arabic words
+#   latChars latacc latOther    letters of Latin-class words; the accented ones; the
+#                               ones at or above U+0250 outside the accented ranges
+#   caps                        letters of ALL-CAPS Latin words
+#   word2 word35 word68         Latin words of 1-2, 3-5 and 6-8 letters, not ALL-CAPS
+#   longChars                   letters of Latin words of 9 or more, not ALL-CAPS
+#   title2 title35 title68      the same words when the first letter is uppercase
+#   titleChars
+#   acc68                       6-8 letter words carrying an accented letter
+#   camel                       lowercase-to-uppercase boundaries inside a word
+#   mk:*                        letter markers, one bucket each (MARKERS)
+#   emoji                       emoji, symbols, ZWJ and variation selectors
+#   punct punctWide             punctuation code points; the ones at or above U+0080
+#   punctRun punctRun3          ASCII punctuation runs; the runs of three or more
+#   underscore comma            U+005F and U+002C inside those runs
+#   apostrophe dashWide         U+0027; U+2010-2015
 BUCKETS: tuple[str, ...] = (
-    "ws", "nl", "cjk", "kana", "hang", "cjkPunct", "num", "caps",
-    "punct", "punctWide", "punctRun", "emoji",
-    "word2", "word35", "word68", "longChars", "camel", "mark",
-    "cyr", "latacc", "arb", "heb", "other", "latMark",
+    'ws', 'nl', 'cjk', 'kana', 'hang', 'cjkPunct', 'num', 'caps', 'punct', 'punctWide',
+    'punctRun', 'emoji', 'word2', 'word35', 'word68', 'longChars', 'camel', 'mark', 'cyr',
+    'latacc', 'arb', 'heb', 'other', 'title2', 'title35', 'title68', 'titleChars', 'acc68',
+    'latChars', 'latOther', 'indent', 'wsChars', 'cjkRuns', 'fullwidth', 'cjkPunctStd',
+    'punctRun3', 'underscore', 'comma', 'apostrophe', 'dashWide', 'arbWords', 'mk:^k:ge5',
+    'mk:ik', 'mk:ak:ge5', 'mk:i$:ge6', 'mk:ek', 'mk:a$:plain', 'mk:ko', 'mk:i$:ge5:plain',
+    'mk:en$', 'mk:#s', 'mk:#l:ge5:plain', 'mk:aa', 'mk:a$:ge5:plain', 'mk:^sa', 'mk:ne:ge5',
+    'mk:^ka:ge6:plain', 'mk:rz', 'mk:ar:ge6:plain', 'mk:zs:plain', 'mk:sz:plain',
+    'hangNoSpace',
 )
 
-# The `latMark` bucket, which the default coefficient table does not price and the
-# `multilingual` profile does. Six letter patterns, each paired with the minimum word
-# length at which it is allowed to fire.
-#
-# `^` and `$` anchor the word: `^k` is "the word starts with k", `en$` is "the word ends
-# in en", and `ei` is "the pair occurs anywhere inside it". `#` stands for any letter the
-# ASCII fold leaves outside a-z, which on Latin-script text is an accented letter, so `#r`
-# is "an accented letter immediately followed by r".
-#
-# The length gates are load-bearing and not cosmetic. Ungated, `i$` fires on 8.9% of
-# running Vietnamese words against a 3.6% median across the European target languages, and
-# a Vietnamese chunk carries 737 Latin words. A gate at 5 code points removes 88% of the
-# Vietnamese i-final words and keeps 48 to 78% of the European ones, because Vietnamese
-# syllables are short and European words are not.
-#
-# A word scores once per pattern it carries and never twice for the same pattern, so one
-# word adds at most 6. Length is code points in the run, the same length the word buckets
-# are cut on, and a gate of 1 admits every word.
-LAT_MARKERS: tuple[tuple[str, int], ...] = (
-    ("#r", 1), ("^k", 6), ("a$", 5), ("ei", 6), ("i$", 5), ("en$", 6),
+# Letter markers. Each entry is (bucket, pattern, minimum word length, unaccented words only).
+# A Latin-class word run, ALL-CAPS included, is folded to a-z with every other letter written
+# as `#`; `^` and `$` anchor the word. A word scores 1 in a marker's bucket when the pattern
+# occurs in "^" + folded + "$", the word is at least the minimum length in code points, and,
+# for an unaccented-only marker, no code point of the word is in R_LATIN_ACCENTED. A word can
+# score in several markers, and at most once in each.
+MARKERS: tuple[tuple[str, str, int, bool], ...] = (
+    ('mk:^k:ge5', '^k', 5, False),
+    ('mk:ik', 'ik', 1, False),
+    ('mk:ak:ge5', 'ak', 5, False),
+    ('mk:i$:ge6', 'i$', 6, False),
+    ('mk:ek', 'ek', 1, False),
+    ('mk:a$:plain', 'a$', 1, True),
+    ('mk:ko', 'ko', 1, False),
+    ('mk:i$:ge5:plain', 'i$', 5, True),
+    ('mk:en$', 'en$', 1, False),
+    ('mk:#s', '#s', 1, False),
+    ('mk:#l:ge5:plain', '#l', 5, True),
+    ('mk:aa', 'aa', 1, False),
+    ('mk:a$:ge5:plain', 'a$', 5, True),
+    ('mk:^sa', '^sa', 1, False),
+    ('mk:ne:ge5', 'ne', 5, False),
+    ('mk:^ka:ge6:plain', '^ka', 6, True),
+    ('mk:rz', 'rz', 1, False),
+    ('mk:ar:ge6:plain', 'ar', 6, True),
+    ('mk:zs:plain', 'zs', 1, True),
+    ('mk:sz:plain', 'sz', 1, True),
 )
 
 
-def _fold(cp: int) -> int:
-    """Case-fold ASCII A-Z and nothing else.
-
-    Deliberately not str.lower(). Unicode lowercasing can change a string's length
-    (U+0130 lowercases to two code points) and would let an accented letter fold onto an
-    ASCII one, which would make a marker fire on a word the fit never saw it fire on.
-    Every code point outside A-Z is left alone and therefore matches no marker.
-    """
-    return cp + 32 if 0x41 <= cp <= 0x5A else cp
+def _fold(cp: int) -> str:
+    """ASCII A-Z folded to a-z; every other letter is `#`."""
+    if 0x41 <= cp <= 0x5A:
+        cp += 32
+    return chr(cp) if 0x61 <= cp <= 0x7A else "#"
 
 
 def bucket_counts(text: str) -> dict[str, int]:
     """One left-to-right pass over code points. Returns the raw bucket counts.
 
-    Every code point lands in exactly one bucket, with three declared exceptions.
-    `punctWide` and `punctRun` ride on top of `punct`, and `latacc` rides on top of
-    the Latin word buckets. Those three surcharges are the only places a code point
-    is charged twice, and estimate() accounts for all three.
-    """
+    At each position the first rule that matches consumes one code point or one run,
+    and the pass moves on past it. Several buckets are surcharges: they count code
+    points or runs that another bucket already prices, and the fit priced each one
+    as the extra cost on top of the others."""
     b = dict.fromkeys(BUCKETS, 0)
     cps = [ord(ch) for ch in text]
     n = len(cps)
@@ -204,33 +253,56 @@ def bucket_counts(text: str) -> dict[str, int]:
     while i < n:
         cp = cps[i]
 
-        # 1. Whitespace. A run of any length is one `ws` unit; `nl` separately
-        #    counts the U+000A inside that run.
+        # 1. Whitespace, consumed as a run. One `ws` per run, `nl` per U+000A in it,
+        #    `wsChars` per code point, and `indent` when the run contains a U+000A and
+        #    carries on past the last one.
         if in_ranges(cp, R_SPACE):
             j = i
+            last_nl = -1
             while j < n and in_ranges(cps[j], R_SPACE):
                 if cps[j] == NEWLINE:
                     b["nl"] += 1
+                    last_nl = j
                 j += 1
             b["ws"] += 1
+            b["wsChars"] += j - i
+            if 0 <= last_nl < j - 1:
+                b["indent"] += 1
             i = j
             continue
 
         sc = script_of(cp)
 
-        # 2. CJK. One character, one unit, no runs.
-        if sc == "cjk":
-            if in_ranges(cp, R_KANA):
-                b["kana"] += 1
-            elif in_ranges(cp, R_HANG):
-                b["hang"] += 1
-            else:
-                b["cjk"] += 1
-            i += 1
-            continue
-        if sc == "cjkp":
-            b["cjkPunct"] += 1
-            i += 1
+        # 2. CJK, consumed as a run of CJK and CJK punctuation code points. One character,
+        #    one unit in `kana`, `hang`, `cjk` or `cjkPunct`, and one `cjkRuns` per run.
+        #    The first code point of every maximal Hangul run also scores `hangNoSpace`
+        #    unless a horizontal space comes right before it.
+        if sc == "cjk" or sc == "cjkp":
+            j = i
+            while j < n and not in_ranges(cps[j], R_SPACE):
+                q = cps[j]
+                s2 = script_of(q)
+                if s2 == "cjk":
+                    if in_ranges(q, R_KANA):
+                        b["kana"] += 1
+                    elif in_ranges(q, R_HANG):
+                        b["hang"] += 1
+                        if (j == 0 or not in_ranges(cps[j - 1], R_HANG)) \
+                                and not _after_space(cps, j):
+                            b["hangNoSpace"] += 1
+                    else:
+                        b["cjk"] += 1
+                elif s2 == "cjkp":
+                    b["cjkPunct"] += 1
+                    if 0xFF00 <= q <= 0xFFEF:
+                        b["fullwidth"] += 1
+                    elif 0x3000 <= q <= 0x303F:
+                        b["cjkPunctStd"] += 1
+                else:
+                    break
+                j += 1
+            b["cjkRuns"] += 1
+            i = j
             continue
 
         # 3. Combining marks stand alone and never count toward a word's length.
@@ -248,7 +320,9 @@ def bucket_counts(text: str) -> dict[str, int]:
             i = j
             continue
 
-        # 5. Words: a maximal run of letters in one script class.
+        # 5. Words: a maximal run of letters in one script class. A Latin-class run also
+        #    stops at a code point at or above U+2000; if that leaves the run empty, the
+        #    code point is one wide punctuation character.
         if _is_letter(text[i]):
             j = i
             while j < n:
@@ -257,16 +331,10 @@ def bucket_counts(text: str) -> dict[str, int]:
                     break
                 if script_of(q) != sc:
                     break
-                # Latin-class runs stop at U+2000. Above it lie letterlike symbols
-                # and enclosed forms that are alphabetic but do not behave as word
-                # characters for any tokenizer measured.
                 if sc is None and q >= 0x2000:
                     break
                 j += 1
             if j == i:
-                # An alphabetic code point that begins no word under these rules,
-                # such as U+2102 DOUBLE-STRUCK CAPITAL C. Treat it as one wide
-                # punctuation character. Without this guard the pointer never moves.
                 b["punct"] += 1
                 b["punctWide"] += 1
                 i += 1
@@ -277,38 +345,30 @@ def bucket_counts(text: str) -> dict[str, int]:
                 b["cyr"] += length
             elif sc == "arb":
                 b["arb"] += length
+                b["arbWords"] += 1
             elif sc == "heb":
                 b["heb"] += length
             elif sc is not None:
                 b["other"] += length          # Greek, Thai, Devanagari
             else:
-                # The accent surcharge is counted across the whole run and before
-                # the ALL-CAPS branch, because an accented ALL-CAPS word is still an
-                # accented word.
+                # A Latin-class word. The surcharges below apply to every such word,
+                # ALL-CAPS included: accented letters, letters at or above U+0250
+                # outside the accented ranges, the letter count and the markers.
+                acc = 0
                 for k in range(i, j):
                     if in_ranges(cps[k], R_LATIN_ACCENTED):
-                        b["latacc"] += 1
-                # `latMark`, scored here for the same reason `latacc` is: it is a
-                # property of the whole run, ALL-CAPS words included. See LAT_MARKERS
-                # for the six patterns and their length gates.
-                has_hash_r = has_ei = False
-                for k in range(i, j - 1):
-                    c0 = _fold(cps[k])
-                    c1 = _fold(cps[k + 1])
-                    if c1 == 0x72 and not 0x61 <= c0 <= 0x7A:     # #r
-                        has_hash_r = True
-                    if c0 == 0x65 and c1 == 0x69:                 # ei
-                        has_ei = True
-                last = _fold(cps[j - 1])
-                b["latMark"] += (
-                    has_hash_r
-                    + (length >= 6 and has_ei)
-                    + (length >= 6 and _fold(cps[i]) == 0x6B)     # ^k
-                    + (length >= 5 and last == 0x61)              # a$
-                    + (length >= 5 and last == 0x69)              # i$
-                    + (length >= 6 and _fold(cps[j - 2]) == 0x65
-                       and last == 0x6E)                          # en$
-                )
+                        acc += 1
+                    elif cps[k] >= 0x0250:
+                        b["latOther"] += 1
+                b["latacc"] += acc
+                b["latChars"] += length
+                folded = "^" + "".join(_fold(cps[k]) for k in range(i, j)) + "$"
+                for name, pat, minlen, plain in MARKERS:
+                    if length >= minlen and not (plain and acc) and pat in folded:
+                        b[name] += 1
+                # ALL-CAPS: at least two letters, at least one cased, every cased one
+                # uppercase. Otherwise the word goes to one length bin, with a title-case
+                # surcharge when its first letter is uppercase.
                 cased = 0
                 upper = 0
                 for k in range(i, j):
@@ -320,16 +380,25 @@ def bucket_counts(text: str) -> dict[str, int]:
                 if length >= 2 and cased > 0 and cased == upper:
                     b["caps"] += length
                 else:
+                    title = _is_upper(text[i])
                     if length <= 2:
                         b["word2"] += 1
+                        if title:
+                            b["title2"] += 1
                     elif length <= 5:
                         b["word35"] += 1
+                        if title:
+                            b["title35"] += 1
                     elif length <= 8:
                         b["word68"] += 1
+                        if title:
+                            b["title68"] += 1
+                        if acc:
+                            b["acc68"] += 1
                     else:
                         b["longChars"] += length
-                    # CamelCase boundaries: an uppercase letter following a cased
-                    # non-uppercase one, as in parseConfig and HTTPServer.
+                        if title:
+                            b["titleChars"] += length
                     for k in range(i + 1, j):
                         cur = text[k]
                         prv = text[k - 1]
@@ -345,283 +414,215 @@ def bucket_counts(text: str) -> dict[str, int]:
             i += 1
             continue
 
-        # 7. ASCII punctuation, consumed as a run. Every character in the run scores
-        #    in `punct`, and the run as a whole scores 1 in `punctRun` however long
-        #    it is. Every code point in R_PUNCT_RUN is below 128, so this branch
-        #    never touches `punctWide`.
+        # 7. ASCII punctuation, consumed as a run. One `punct` per code point, one
+        #    `punctRun` per run, `punctRun3` when the run has three or more code points.
         if in_ranges(cp, R_PUNCT_RUN):
             j = i
             while j < n and in_ranges(cps[j], R_PUNCT_RUN):
                 b["punct"] += 1
+                if cps[j] == 0x5F:
+                    b["underscore"] += 1
+                elif cps[j] == 0x2C:
+                    b["comma"] += 1
                 j += 1
             b["punctRun"] += 1
+            if j - i >= 3:
+                b["punctRun3"] += 1
             i = j
             continue
 
-        # 8. Everything else is punctuation. Non-ASCII additionally scores the
-        #    `punctWide` surcharge.
+        # 8. Everything else is punctuation. At or above U+0080 it is also wide.
         b["punct"] += 1
         if cp >= 128:
             b["punctWide"] += 1
+            if 0x2010 <= cp <= 0x2015:
+                b["dashWide"] += 1
+        elif cp == 0x27:
+            b["apostrophe"] += 1
         i += 1
     return b
 
 
 # --- coefficients -----------------------------------------------------------
 #
-# Fitted 2026-08-29 by non-negative least squares on 808 chunks, 2,160,395
-# characters, against five tokenizers, with five-fold cross-validation grouped by
-# source. One shared feature set serves all five generations; only the floats
-# differ. That is measured and not assumed: per-generation feature sets were
-# scored and lose on both Claude columns.
+# Fitted 2026-09-27 by non-negative least squares (Lawson-Hanson active set, no
+# intercept) on 69,648 chunks and 146,320,832 characters: 808 calibration chunks of
+# source code, JSON, technical Markdown and prose in 12 languages, 45,629 Wikipedia
+# chunks in 29 languages, and 23,211 chunks of published source code. Every true count
+# comes from an offline tokenizer: ctok for the two Claude columns, tiktoken for o200k
+# and cl100k, the gemma3 SentencePiece model for gemini. Each column has its own row weights:
+# (1 / true count) ** p within a block of rows, each block scaled to a fixed share of
+# the total (PROVENANCE["weights"]).
 #
-# A coefficient of exactly 0 is not a rounding artefact. It means the fit could
-# find no use for that bucket on that generation. Exactly one lands there in this
-# table: punctWide on o200k.
+# `hang` and `hangNoSpace` of the o200k, cl100k and gemini columns come from a second
+# stage fitted on the 1,707 of those chunks that contain Hangul, with the column's
+# other 59 prices held at their first-stage values (PROVENANCE["hangul_stage"]). The
+# two Claude columns take `hang` from the first stage and price `hangNoSpace` at 0.
+#
+# Five decimal places make every implementation agree bit for bit. They are not five
+# significant digits; README.md gives each float's bootstrap standard error.
+#
+# estimate() sums the terms in the order of each column below. Keep that order in a
+# port: a total that lands exactly on .5 rounds to the even neighbour, and a different
+# summation order can move it off the boundary.
 
 COEFFICIENTS: dict[str, dict[str, float]] = {
-    # claude-opus-4-7, claude-opus-4-8, claude-opus-5, claude-sonnet-5,
-    # claude-fable-5: measured token-identical on 81,744 tokens.
-    "claude": {
-        "ws": 0.15082, "nl": 0.88951, "cjk": 1.14050, "kana": 0.81266,
-        "hang": 1.33051, "num": 1.64130, "caps": 0.88050, "punct": 0.30109,
-        "punctWide": 0.30750, "punctRun": 0.94150, "emoji": 5.67236,
-        "word2": 0.42890, "word35": 1.25169, "word68": 2.06196,
-        "longChars": 0.32142, "camel": 1.81557, "mark": 1.71751,
-        "cyr": 0.37246, "latacc": 1.09752, "arb": 0.73599, "heb": 0.77411,
-        "other": 0.72418,
+    'claude': {
+        'ws': 0.11348, 'nl': 0.48790, 'cjk': 1.08669, 'kana': 0.77593, 'hang': 1.10345,
+        'num': 1.33328, 'caps': 0.68524, 'punct': 0.18834, 'punctWide': 0.37180,
+        'punctRun': 0.93446, 'emoji': 1.09175, 'word2': 0.85408, 'word35': 0.81459,
+        'word68': 1.00346, 'longChars': 0.21416, 'camel': 1.24676, 'mark': 1.59375,
+        'cyr': 0.41770, 'latacc': 0.94857, 'arb': 0.62708, 'heb': 0.77702, 'other': 0.74146,
+        'title2': 0.68346, 'title35': 1.09174, 'title68': 1.23368, 'titleChars': 0.14419,
+        'mk:^k:ge5': 0.59918, 'mk:ik': 2.17489, 'mk:ak:ge5': 2.72113, 'mk:i$:ge6': 0.00000,
+        'mk:ek': 0.71555, 'mk:a$:plain': 0.00000, 'indent': 0.76520, 'acc68': 0.72654,
+        'mk:ko': 0.25725, 'dashWide': 1.47718, 'mk:i$:ge5:plain': 3.08825, 'cjkRuns': 0.64207,
+        'mk:en$': 2.79575, 'mk:#s': 0.00000, 'punctRun3': 0.59501, 'mk:#l:ge5:plain': 14.50232,
+        'latChars': 0.07006, 'underscore': 0.23854, 'mk:aa': 4.34797,
+        'mk:a$:ge5:plain': 2.13775, 'mk:^sa': 2.99183, 'mk:ne:ge5': 0.75554,
+        'mk:^ka:ge6:plain': 4.57584, 'fullwidth': 0.77492, 'comma': 0.22387,
+        'apostrophe': 0.63835, 'wsChars': 0.06118, 'mk:rz': 4.35071, 'cjkPunctStd': 0.43979,
+        'mk:ar:ge6:plain': 0.39517, 'mk:zs:plain': 14.12831, 'latOther': 2.12780,
+        'mk:sz:plain': 0.00000, 'arbWords': 0.56722,
+        'hangNoSpace': 0.00000,
     },
-    # claude-sonnet-4-5, claude-haiku-4-5: the older tokenizer family.
-    "claude-legacy": {
-        "ws": 0.21966, "nl": 1.09437, "cjk": 1.13777, "kana": 0.81275,
-        "hang": 1.31089, "num": 1.57510, "caps": 0.39795, "punct": 0.13921,
-        "punctWide": 0.24288, "punctRun": 0.97765, "emoji": 4.88216,
-        "word2": 0.38281, "word35": 0.92090, "word68": 1.09653,
-        "longChars": 0.11396, "camel": 1.84319, "mark": 1.73718,
-        "cyr": 0.36422, "latacc": 1.12890, "arb": 0.72180, "heb": 0.76283,
-        "other": 0.71339,
+    'claude-legacy': {
+        'ws': 0.11300, 'nl': 0.57763, 'cjk': 1.12016, 'kana': 0.78319, 'hang': 1.15106,
+        'num': 1.34987, 'caps': 0.17351, 'punct': 0.06934, 'punctWide': 0.50113,
+        'punctRun': 0.95805, 'emoji': 1.40037, 'word2': 0.72130, 'word35': 0.45559,
+        'word68': 0.29530, 'longChars': 0.07481, 'camel': 0.55826, 'mark': 1.49908,
+        'cyr': 0.44059, 'latacc': 1.10234, 'arb': 0.62827, 'heb': 0.78812, 'other': 0.75061,
+        'title2': 0.26790, 'title35': 0.49613, 'title68': 0.57509, 'titleChars': 0.10689,
+        'mk:^k:ge5': 0.90266, 'mk:ik': 1.72017, 'mk:ak:ge5': 2.57722, 'mk:i$:ge6': 0.00000,
+        'mk:ek': 0.63899, 'mk:a$:plain': 0.05467, 'indent': 1.08810, 'acc68': 0.50827,
+        'mk:ko': 0.47134, 'dashWide': 0.79668, 'mk:i$:ge5:plain': 2.22267, 'cjkRuns': 0.51090,
+        'mk:en$': 1.98726, 'mk:#s': 0.00000, 'punctRun3': 0.23358, 'mk:#l:ge5:plain': 13.79551,
+        'latChars': 0.08145, 'underscore': 0.08520, 'mk:aa': 2.07190,
+        'mk:a$:ge5:plain': 1.42813, 'mk:^sa': 2.05996, 'mk:ne:ge5': 0.74814,
+        'mk:^ka:ge6:plain': 3.77208, 'fullwidth': 0.38526, 'comma': 0.10314,
+        'apostrophe': 0.65022, 'wsChars': 0.06615, 'mk:rz': 2.10163, 'cjkPunctStd': 0.29782,
+        'mk:ar:ge6:plain': 0.48263, 'mk:zs:plain': 1.40536, 'latOther': 3.31747,
+        'mk:sz:plain': 0.00000, 'arbWords': 0.58149,
+        'hangNoSpace': 0.00000,
     },
-    # OpenAI o200k_base: GPT-4o, GPT-4.1, GPT-5.x, o1/o3/o4-mini.
-    "o200k": {
-        "ws": 0.20807, "nl": 0.87552, "cjk": 0.85869, "kana": 0.78964,
-        "hang": 0.73488, "num": 1.27501, "caps": 0.17197, "punct": 0.10887,
-        "punctWide": 0.00000, "punctRun": 0.63549, "emoji": 3.90532,
-        "word2": 0.91323, "word35": 0.88736, "word68": 0.82891,
-        "longChars": 0.14146, "camel": 0.90845, "mark": 0.63148,
-        "cyr": 0.24104, "latacc": 0.11085, "arb": 0.32115, "heb": 0.41437,
-        "other": 0.37851,
+    'o200k': {
+        'ws': 0.34358, 'nl': 0.45161, 'cjk': 0.82890, 'kana': 0.74088, 'hang': 0.64480,
+        'num': 1.04480, 'caps': 0.04141, 'punct': 0.00000, 'punctWide': 0.13630,
+        'punctRun': 0.88509, 'emoji': 0.69587, 'word2': 0.50315, 'word35': 0.17313,
+        'word68': 0.03078, 'longChars': 0.01369, 'camel': 0.22882, 'mark': 0.47935,
+        'cyr': 0.25154, 'latacc': 0.26434, 'arb': 0.13411, 'heb': 0.37436, 'other': 0.35190,
+        'title2': 0.19868, 'title35': 0.14187, 'title68': 0.11700, 'titleChars': 0.05872,
+        'mk:^k:ge5': 0.71631, 'mk:ik': 1.45316, 'mk:ak:ge5': 0.98102, 'mk:i$:ge6': 0.27580,
+        'mk:ek': 2.00436, 'mk:a$:plain': 0.14541, 'indent': 0.44325, 'acc68': 1.77488,
+        'mk:ko': 1.66799, 'dashWide': 1.38662, 'mk:i$:ge5:plain': 1.70345, 'cjkRuns': 0.00000,
+        'mk:en$': 0.77182, 'mk:#s': 1.86572, 'punctRun3': 0.47380, 'mk:#l:ge5:plain': 4.98245,
+        'latChars': 0.09467, 'underscore': 0.00000, 'mk:aa': 0.53432,
+        'mk:a$:ge5:plain': 0.84998, 'mk:^sa': 0.30860, 'mk:ne:ge5': 0.32358,
+        'mk:^ka:ge6:plain': 2.81650, 'fullwidth': 0.93362, 'comma': 0.18421,
+        'apostrophe': 0.26959, 'wsChars': 0.01871, 'mk:rz': 2.23883, 'cjkPunctStd': 0.43897,
+        'mk:ar:ge6:plain': 0.33374, 'mk:zs:plain': 6.70646, 'latOther': 2.22737,
+        'mk:sz:plain': 2.15175, 'arbWords': 0.80798,
+        'hangNoSpace': 0.79129,
     },
-    # OpenAI cl100k_base: GPT-4, GPT-3.5-turbo, text-embedding-3-*.
-    "cl100k": {
-        "ws": 0.26741, "nl": 0.98286, "cjk": 1.29798, "kana": 1.03003,
-        "hang": 1.23908, "num": 0.84841, "caps": 0.17286, "punct": 0.15759,
-        "punctWide": 1.68743, "punctRun": 0.56427, "emoji": 2.47126,
-        "word2": 1.11275, "word35": 0.81344, "word68": 0.59397,
-        "longChars": 0.15955, "camel": 0.37484, "mark": 1.03969,
-        "cyr": 0.47875, "latacc": 0.97388, "arb": 0.76789, "heb": 1.12564,
-        "other": 0.99794,
+    'cl100k': {
+        'ws': 0.48690, 'nl': 0.49843, 'cjk': 1.31560, 'kana': 0.95173, 'hang': 1.16344,
+        'num': 1.13883, 'caps': 0.00489, 'punct': 0.00000, 'punctWide': 1.22231,
+        'punctRun': 0.83240, 'emoji': 0.51514, 'word2': 0.54566, 'word35': 0.15089,
+        'word68': 0.00000, 'longChars': 0.07702, 'camel': 0.05776, 'mark': 1.21142,
+        'cyr': 0.50001, 'latacc': 1.10909, 'arb': 0.67783, 'heb': 1.07295, 'other': 0.96465,
+        'title2': 0.00290, 'title35': 0.15234, 'title68': 0.00000, 'titleChars': 0.04074,
+        'mk:^k:ge5': 1.01973, 'mk:ik': 1.68965, 'mk:ak:ge5': 1.45413, 'mk:i$:ge6': 0.78294,
+        'mk:ek': 1.90121, 'mk:a$:plain': 0.43201, 'indent': 0.74230, 'acc68': 1.40504,
+        'mk:ko': 1.97795, 'dashWide': 0.11021, 'mk:i$:ge5:plain': 2.36279, 'cjkRuns': 0.00000,
+        'mk:en$': 1.64837, 'mk:#s': 0.20344, 'punctRun3': 0.53996, 'mk:#l:ge5:plain': 10.44445,
+        'latChars': 0.05509, 'underscore': 0.00000, 'mk:aa': 3.45918,
+        'mk:a$:ge5:plain': 1.56308, 'mk:^sa': 1.17914, 'mk:ne:ge5': 0.21382,
+        'mk:^ka:ge6:plain': 2.97896, 'fullwidth': 0.53640, 'comma': 0.42464,
+        'apostrophe': 0.14877, 'wsChars': 0.00000, 'mk:rz': 1.79485, 'cjkPunctStd': 0.39194,
+        'mk:ar:ge6:plain': 0.14486, 'mk:zs:plain': 4.64554, 'latOther': 2.53540,
+        'mk:sz:plain': 0.98928, 'arbWords': 0.25295,
+        'hangNoSpace': 0.82169,
     },
-    # Google. The underlying artefact is the gemma3 SentencePiece model, 262,144
-    # pieces, shared by every generative model the API serves and by the Gemma
-    # open weights. Not gemini-embedding-*, which uses a different tokenizer.
-    "gemini": {
-        "ws": 0.05273, "nl": 1.42431, "cjk": 0.70727, "kana": 0.46900,
-        "hang": 0.70079, "num": 2.04923, "caps": 0.25771, "punct": 0.11437,
-        "punctWide": 0.07056, "punctRun": 0.87915, "emoji": 3.58867,
-        "word2": 0.85964, "word35": 0.89277, "word68": 1.29285,
-        "longChars": 0.09807, "camel": 1.15128, "mark": 0.20149,
-        "cyr": 0.24213, "latacc": 0.09373, "arb": 0.37441, "heb": 0.51904,
-        "other": 0.40764,
+    'gemini': {
+        'ws': 0.14403, 'nl': 0.77466, 'cjk': 0.64330, 'kana': 0.43174, 'hang': 0.66300,
+        'num': 2.16533, 'caps': 0.13131, 'punct': 0.04979, 'punctWide': 0.10384,
+        'punctRun': 0.96071, 'emoji': 0.40797, 'word2': 0.77579, 'word35': 0.61973,
+        'word68': 0.57800, 'longChars': 0.09083, 'camel': 0.70234, 'mark': 0.07909,
+        'cyr': 0.28850, 'latacc': 0.11857, 'arb': 0.18877, 'heb': 0.49677, 'other': 0.40494,
+        'title2': 0.12728, 'title35': 0.08823, 'title68': 0.00000, 'titleChars': 0.03159,
+        'mk:^k:ge5': 0.65795, 'mk:ik': 1.23781, 'mk:ak:ge5': 1.02724, 'mk:i$:ge6': 0.67860,
+        'mk:ek': 1.34009, 'mk:a$:plain': 0.26652, 'indent': 0.74767, 'acc68': 2.00385,
+        'mk:ko': 2.39254, 'dashWide': 1.51938, 'mk:i$:ge5:plain': 1.29880, 'cjkRuns': 0.00000,
+        'mk:en$': 1.28897, 'mk:#s': 1.79849, 'punctRun3': 0.07572, 'mk:#l:ge5:plain': 13.43466,
+        'latChars': 0.03135, 'underscore': 0.20517, 'mk:aa': 1.52123,
+        'mk:a$:ge5:plain': 0.68869, 'mk:^sa': 0.89778, 'mk:ne:ge5': 0.00000,
+        'mk:^ka:ge6:plain': 2.11375, 'fullwidth': 1.39800, 'comma': 0.25980,
+        'apostrophe': 0.34843, 'wsChars': 0.02348, 'mk:rz': 1.52799, 'cjkPunctStd': 0.88173,
+        'mk:ar:ge6:plain': 0.09944, 'mk:zs:plain': 8.64541, 'latOther': 1.54281,
+        'mk:sz:plain': 1.50796, 'arbWords': 0.84403,
+        'hangNoSpace': 0.53070,
     },
 }
 
 GENERATIONS: tuple[str, ...] = tuple(COEFFICIENTS)
 
-# Optional 23rd bucket: CJK punctuation and fullwidth forms priced apart from
-# ideographs. Off by default because it is worth under the decision bar on all
-# five generations and is negative on both OpenAI columns. Worth turning on if
-# your text is dense in fullwidth punctuation.
-CJK_PUNCT_COEFFICIENTS: dict[str, dict[str, float]] = {
-    "claude": {"cjk": 1.00494, "cjkPunct": 2.56856},
-    "claude-legacy": {"cjk": 1.01816, "cjkPunct": 2.39782},
-    "o200k": {"cjk": 0.76445, "cjkPunct": 1.84569},
-    "cl100k": {"cjk": 1.23216, "cjkPunct": 1.99136},
-    "gemini": {"cjk": 0.56341, "cjkPunct": 2.22289},
-}
-
-# --- the multilingual profile ------------------------------------------------
-#
-# A second coefficient set, not a replacement. The default table above is fitted on 808
-# chunks in 11 Wikipedia languages plus 7 file registers, and it under-counts continental
-# European prose by about a fifth. This one is fitted on that corpus plus 288 chunks of
-# German, French, Spanish, Italian, Portuguese, Czech, Polish, Turkish and Dutch
-# Wikipedia, 32 per language, and it prices the 23rd bucket `latMark`.
-#
-# The two are the two honest points on a measured trade-off, not a better and a worse
-# table. Held out, Claude 4.7+, default > multilingual:
-#
-#   European prose, 20,895 chunks       20.70 > 8.10    the multilingual profile wins
-#   Wikipedia in 39 languages           19.50 > 10.48   the multilingual profile wins
-#   the 1,287-chunk validation set      11.82 > 6.72    the multilingual profile wins
-#   English Wikipedia                   10.56 > 8.17    the multilingual profile wins
-#   source code                          7.77 > 7.75    even, 0.02 apart
-#   the calibration corpus, out of fold  5.40 > 5.32    even, under the 0.1 noise floor
-#   strings under 250 characters         7.22 > 7.07    the multilingual profile by 0.15
-#
-# On o200k, cl100k and Gemini the profile is a European and multilingual-Wikipedia trade
-# and not a general improvement. Use it when your text is continental European prose or
-# mixed-language Wikipedia-like content. Keep the default for CJK-dominant text and for
-# languages the marker set does not serve, which are named in README.md under Limits.
-#
-# SIX FLOATS ARE DELIBERATELY NOT REFITTED and carry the default column's values exactly:
-# ws, nl, punct, punctWide, punctRun and emoji. Those six are identified by the
-# calibration corpus's file registers -- telegraph, JSON, markdown, source -- and the
-# European extension contains no telegraph, no emoji, no JSON and almost no newlines, so
-# refitting them on it moves them without evidence. Measured: letting them move costs the
-# calibration corpus 0.28 MAPE points out of fold, takes four home strata past their
-# noise instead of one, and drives `emoji` to 1.24 / 0.00 / 1.45 on o200k / cl100k /
-# Gemini, which is outside the sanity gate this page publishes.
-MULTILINGUAL_COEFFICIENTS: dict[str, dict[str, float]] = {
-    "claude": {
-        "ws": 0.15082, "nl": 0.88951, "cjk": 1.14310, "kana": 0.81086,
-        "hang": 1.33073, "num": 1.52637, "caps": 0.82205, "punct": 0.30109,
-        "punctWide": 0.30750, "punctRun": 0.94150, "emoji": 5.67236,
-        "word2": 0.73601, "word35": 1.34254, "word68": 1.82737,
-        "longChars": 0.34596, "camel": 0.98601, "mark": 1.71420,
-        "cyr": 0.37274, "latacc": 0.92756, "arb": 0.73575, "heb": 0.77437,
-        "other": 0.72405, "latMark": 3.43702,
-    },
-    "claude-legacy": {
-        "ws": 0.21966, "nl": 1.09437, "cjk": 1.13996, "kana": 0.81084,
-        "hang": 1.31086, "num": 1.47540, "caps": 0.38407, "punct": 0.13921,
-        "punctWide": 0.24288, "punctRun": 0.97765, "emoji": 4.88216,
-        "word2": 0.59266, "word35": 0.84269, "word68": 0.98384,
-        "longChars": 0.17420, "camel": 1.05661, "mark": 1.73205,
-        "cyr": 0.36438, "latacc": 1.11371, "arb": 0.72164, "heb": 0.76303,
-        "other": 0.71322, "latMark": 2.70713,
-    },
-    "o200k": {
-        "ws": 0.20807, "nl": 0.87552, "cjk": 0.85058, "kana": 0.79129,
-        "hang": 0.73318, "num": 1.49297, "caps": 0.15776, "punct": 0.10887,
-        "punctWide": 0.00000, "punctRun": 0.63549, "emoji": 3.90532,
-        "word2": 0.50323, "word35": 0.36867, "word68": 1.69633,
-        "longChars": 0.18338, "camel": 0.61205, "mark": 0.62055,
-        "cyr": 0.23960, "latacc": 0.54693, "arb": 0.32059, "heb": 0.41248,
-        "other": 0.37746, "latMark": 1.30142,
-    },
-    "cl100k": {
-        "ws": 0.26741, "nl": 0.98286, "cjk": 1.29043, "kana": 1.03156,
-        "hang": 1.23761, "num": 1.05524, "caps": 0.13703, "punct": 0.15759,
-        "punctWide": 1.68743, "punctRun": 0.56427, "emoji": 2.47126,
-        "word2": 0.67849, "word35": 0.44266, "word68": 1.30123,
-        "longChars": 0.19689, "camel": 0.00000, "mark": 1.02896,
-        "cyr": 0.47736, "latacc": 1.30033, "arb": 0.76736, "heb": 1.12379,
-        "other": 0.99686, "latMark": 2.10752,
-    },
-    "gemini": {
-        "ws": 0.05273, "nl": 1.42431, "cjk": 0.70238, "kana": 0.46972,
-        "hang": 0.69969, "num": 2.15797, "caps": 0.21536, "punct": 0.11437,
-        "punctWide": 0.07056, "punctRun": 0.87915, "emoji": 3.58867,
-        "word2": 0.70466, "word35": 0.43391, "word68": 1.96863,
-        "longChars": 0.15664, "camel": 0.64534, "mark": 0.19169,
-        "cyr": 0.24137, "latacc": 0.44270, "arb": 0.37394, "heb": 0.51788,
-        "other": 0.40679, "latMark": 1.33791,
-    },
-}
-
-PROFILES: dict[str, dict[str, dict[str, float]]] = {
-    "default": COEFFICIENTS,
-    "multilingual": MULTILINGUAL_COEFFICIENTS,
-}
-
-# Persist this next to any stored estimate. The floats expire, and an estimate with
-# no record of which coefficients produced it cannot be audited later.
 PROVENANCE: dict[str, object] = {
-    "fitted_on": "2026-08-29",
-    "buckets": 22,
-    "corpus": "808 chunks, 2,160,395 chars: 456 file content + 352 Wikipedia in 11 languages",
-    "instrument": ("anthropic count_tokens; local tiktoken o200k_base and cl100k_base; "
-                   "local gemma3 sentencepiece, API-verified 418/418"),
-    "cv_mape": {"claude": 5.26, "claude-legacy": 5.29, "o200k": 6.31,
-                "cl100k": 5.29, "gemini": 6.04},
+    "fitted_on": "2026-09-27",
+    "priced_counters": 61,
+    "solver": "non-negative least squares, Lawson-Hanson active set, no intercept",
+    "corpus": {"chunks": 69648, "characters": 146320832, "calibration": 808,
+               "wikipedia": 45629, "wikipedia_languages": 29, "source_code": 23211},
+    "blocks": {"cal": "the 808 calibration chunks", "code": "published source code",
+               "en": "English and Simple English Wikipedia", "zh": "Chinese Wikipedia",
+               "euro": "German, French, Spanish, Italian, Portuguese, Czech, Polish and "
+                       "Turkish Wikipedia",
+               "hu": "Hungarian Wikipedia",
+               "latin": "Catalan, Cebuano, Basque, Malay, Dutch, Norwegian, "
+                        "Serbo-Croatian, Uzbek and Vietnamese Wikipedia",
+               "nonlatin": "Arabic, Egyptian Arabic, Chechen, Greek, Hebrew, Japanese, "
+                           "Korean and Russian Wikipedia"},
+    "row_weight": "(1 / true count) ** p within a block; each block scaled so its total "
+                  "weight is its share divided by the sum of the shares",
+    "weights": {
+        "claude": {"p": 1.5, "shares": {"cal": 2.0, "code": 2.0, "en": 0.25, "zh": 0.25, "euro": 1.0, "hu": 0.125, "latin": 0.125, "nonlatin": 0.5}},
+        "claude-legacy": {"p": 2.0, "shares": {"cal": 2.0, "code": 0.5, "en": 1.0, "zh": 0.25, "euro": 2.0, "hu": 0.25, "latin": 0.5, "nonlatin": 0.5}},
+        "o200k": {"p": 2.0, "shares": {"cal": 1.0, "code": 1.0, "en": 4.0, "zh": 2.0, "euro": 0.5, "hu": 0.125, "latin": 1.0, "nonlatin": 0.125}},
+        "cl100k": {"p": 1.5, "shares": {"cal": 2.0, "code": 1.0, "en": 1.0, "zh": 1.0, "euro": 0.25, "hu": 1.0, "latin": 0.5, "nonlatin": 1.0}},
+        "gemini": {"p": 1.5, "shares": {"cal": 1.0, "code": 4.0, "en": 2.0, "zh": 1.0, "euro": 0.5, "hu": 1.0, "latin": 0.5, "nonlatin": 1.0}},
+    },
+    "hangul_stage": {
+        "rows": "the 1,707 fitting chunks that contain a code point of R_HANG",
+        "groups": ["Korean Wikipedia", "calibration Korean Wikipedia",
+                   "calibration Korean plaintext extracts", "source code",
+                   "other-language Wikipedia", "other calibration chunks"],
+        "group_weight": "each group's share split evenly over its rows; share 1, or "
+                        "korean_wikipedia_share for Korean Wikipedia",
+        "fit": {"claude": None, "claude-legacy": None,
+                "o200k": {"korean_wikipedia_share": 1, "loss": "squared relative error"},
+                "cl100k": {"korean_wikipedia_share": 4, "loss": "absolute relative error"},
+                "gemini": {"korean_wikipedia_share": 4, "loss": "absolute relative error"}},
+    },
+    "markers": MARKERS,
 }
 
-MULTILINGUAL_PROVENANCE: dict[str, object] = {
-    "fitted_on": "2026-08-30",
-    "buckets": 23,
-    "corpus": ("1,096 chunks, 2,898,907 chars: the 808-chunk calibration corpus plus 288 "
-               "Wikipedia chunks in de fr es it pt cs pl tr nl, 32 per language"),
-    "instrument": ("ctok fork at fix/opus-4-8-frame for both Claude columns; local "
-                   "tiktoken o200k_base and cl100k_base; sha256-pinned gemma3 "
-                   "sentencepiece. No token count was re-measured: every one is the "
-                   "count the calibration corpus already recorded"),
-    "frozen": ["ws", "nl", "punct", "punctWide", "punctRun", "emoji"],
-    "markers": LAT_MARKERS,
-    "cv_mape_calibration_corpus": {"claude": 5.32, "claude-legacy": 5.34, "o200k": 6.89,
-                                   "cl100k": 5.67, "gemini": 6.92},
-    "heldout_mape_european": {"claude": 8.10, "claude-legacy": 9.06, "o200k": 9.48,
-                              "cl100k": 8.08, "gemini": 8.81},
-}
 
-
-def estimate(text: str, generation: str = "claude", split_cjk_punct: bool = False,
-             profile: str = "default") -> int:
-    """Estimated token count for `text` under one tokenizer generation.
-
-    `profile` selects the coefficient set. "default" is the shipped table, fitted on 808
-    chunks in 11 Wikipedia languages plus 7 file registers. "multilingual" adds nine
-    continental European languages and prices the `latMark` bucket. It is the better table
-    for continental European prose and for mixed-language encyclopedic text; the default
-    stays ahead on CJK-dominant text and on the languages README.md names under Limits.
-    See MULTILINGUAL_COEFFICIENTS for the measured trade.
-    """
+def estimate(text: str, generation: str = "claude") -> int:
+    """Estimated token count for `text` under one tokenizer generation."""
     if not text:
         return 0
     try:
-        table = PROFILES[profile]
-    except KeyError:
-        raise ValueError(f"unknown profile: {profile}") from None
-    try:
-        c = table[generation]
+        c = COEFFICIENTS[generation]
     except KeyError:
         raise ValueError(f"unknown generation: {generation}") from None
     b = bucket_counts(text)
-    total = (
-        c["ws"] * b["ws"]
-        + c["nl"] * b["nl"]
-        + c["kana"] * b["kana"]
-        + c["hang"] * b["hang"]
-        + c["num"] * b["num"]
-        + c["caps"] * b["caps"]
-        # `punct` counts every punctuation character including the non-ASCII ones,
-        # and `punctWide` counts the non-ASCII ones a second time. Subtracting
-        # recovers the two disjoint classes the fit actually saw: ASCII punctuation
-        # priced at c["punct"], non-ASCII priced at c["punctWide"].
-        + c["punct"] * (b["punct"] - b["punctWide"])
-        + c["punctWide"] * b["punctWide"]
-        + c["punctRun"] * b["punctRun"]
-        + c["emoji"] * b["emoji"]
-        + c["word2"] * b["word2"]
-        + c["word35"] * b["word35"]
-        + c["word68"] * b["word68"]
-        + c["longChars"] * b["longChars"]
-        + c["camel"] * b["camel"]
-        + c["mark"] * b["mark"]
-        + c["cyr"] * b["cyr"]
-        + c["latacc"] * b["latacc"]
-        + c["arb"] * b["arb"]
-        + c["heb"] * b["heb"]
-        + c["other"] * b["other"]
-        # The 23rd bucket exists only in the multilingual profile. The default table has
-        # no entry for it, so the term drops out and the default profile is a pure
-        # 22-bucket sum.
-        + c.get("latMark", 0.0) * b["latMark"]
-    )
-    if split_cjk_punct:
-        s = CJK_PUNCT_COEFFICIENTS[generation]
-        total += s["cjk"] * b["cjk"] + s["cjkPunct"] * b["cjkPunct"]
-    else:
-        total += c["cjk"] * (b["cjk"] + b["cjkPunct"])
+    total = 0.0
+    for name, coef in c.items():
+        if name == "punct":
+            total += coef * (b["punct"] - b["punctWide"])
+        elif name == "cjk":
+            total += coef * (b["cjk"] + b["cjkPunct"])
+        else:
+            total += coef * b[name]
     return max(1, round(total))
 
 
@@ -697,10 +698,11 @@ IMAGE_PROVENANCE: dict[str, object] = {
                    "generativelanguage countTokens IMAGE modality; openai "
                    "chat/completions usage.prompt_tokens, marker-subtracted"),
     "exact_rate": {
-        "anthropic": "138/138 on real images, 437/438 on synthetic",
-        "anthropic-legacy": "157/157 synthetic, not re-validated on real images",
-        "gemini": "70/70 held out, 150/150 overall",
-        "openai": "24/24 across six models",
+        "anthropic": "136/136 on real images, 551/552 on synthetic",
+        "anthropic-legacy": "186/186 synthetic, not validated on real images",
+        "gemini": "275/275 across 13 model ids, 70/70 held out",
+        "gemini-legacy": "60/60 across 9 model ids",
+        "openai": "23/23 across six models",
     },
 }
 
@@ -821,7 +823,7 @@ def _openai_tokens(w: int, h: int, s: dict[str, object]) -> int:
     patches = _ceil_div(w, 32) * _ceil_div(h, 32)
     # The API floors this product. The published rule says round up, and the
     # published worked examples are one token high wherever the product is not
-    # already a whole number. The measurement wins: 24 of 24 probes floored.
+    # already a whole number. The measurement wins: 23 of 23 probes match the floor.
     return patches * num // den
 
 
@@ -836,16 +838,16 @@ def estimate_image_tokens(width: int, height: int,
     Verified generations, and what each was verified against:
 
       anthropic            claude-opus-4-8, claude-opus-5, claude-sonnet-5,
-                           claude-fable-5. 138 real images exact, 437 of 438
+                           claude-fable-5. 136 real images exact, 551 of 552
                            synthetic exact.
       anthropic-legacy     claude-sonnet-4-5, claude-haiku-4-5. Synthetic only,
-                           157 exact; never re-validated on real images.
+                           186 exact; never validated on real images.
       gemini               gemini-3-flash-preview through gemini-3.7-flash, the
                            -latest aliases, gemini-3.1-pro-preview,
                            gemini-robotics-er-2-preview, gemini-3.5-transcribe.
-                           150 probes exact, 70 of them held out.
+                           275 probes exact, plus 70 of 70 held out.
       gemini-legacy        gemini-2.5-flash, gemma-4-*, the image and omni
-                           models, deep-research-*. Flat, 34 probes.
+                           models, deep-research-*. Flat, 60 probes.
       openai-gpt-5.4       verified on gpt-5.4-nano, 12 probes. gpt-5.4 and
                            gpt-5.4-mini share the documented profile and were
                            not probed.
@@ -890,11 +892,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--image", metavar="WxH",
                    help="price one image of these pixel dimensions and exit; "
                         "reads no text and takes no file")
-    p.add_argument("--split-cjk-punct", action="store_true",
-                   help="price CJK punctuation and fullwidth forms apart from ideographs")
-    p.add_argument("--profile", default="default", choices=sorted(PROFILES),
-                   help="coefficient set: default, or multilingual for continental "
-                        "European prose and mixed-language encyclopedic text")
     p.add_argument("--buckets", action="store_true",
                    help="also print the raw bucket counts, one per line")
     args = p.parse_args(argv)
@@ -916,8 +913,7 @@ def main(argv: list[str] | None = None) -> int:
         text = sys.stdin.read()
 
     try:
-        print(estimate(text, args.generation or "claude", args.split_cjk_punct,
-                       args.profile))
+        print(estimate(text, args.generation or "claude"))
     except (ValueError, KeyError) as exc:
         print(f"novocab: {exc}", file=sys.stderr)
         return 2

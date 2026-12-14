@@ -1,11 +1,12 @@
 // Package novocab estimates token counts without shipping a tokenizer vocabulary.
 //
 // It is a Go port of github.com/wdhwg001/novocab at commit
-// 3fc5d196045ea8d742d0db4148d1b08e5fa76fad. The counting rules and coefficient
-// order intentionally follow that reference implementation.
+// 064026432bf5b96882b1e4c3933da0a1f1b9740f. The counting rules and coefficient
+// summation order intentionally follow that reference implementation.
 package novocab
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -15,7 +16,7 @@ import (
 
 const (
 	// ReferenceCommit is the upstream novocab revision implemented by this package.
-	ReferenceCommit = "3fc5d196045ea8d742d0db4148d1b08e5fa76fad"
+	ReferenceCommit = "064026432bf5b96882b1e4c3933da0a1f1b9740f"
 	// UnicodeVersion is the category-table version used by BucketCounts.
 	UnicodeVersion = "16.0.0"
 )
@@ -36,41 +37,43 @@ func Generations() []Generation {
 	return []Generation{Claude, ClaudeLegacy, O200K, CL100K, Gemini}
 }
 
-// Profile selects the fitted coefficient set.
-type Profile string
-
-const (
-	DefaultProfile      Profile = "default"
-	MultilingualProfile Profile = "multilingual"
-)
-
-// Profiles returns all supported coefficient profiles.
-func Profiles() []Profile {
-	return []Profile{DefaultProfile, MultilingualProfile}
+// MarkerNames returns the 20 Latin-word marker bucket names in Counts.Markers index order.
+func MarkerNames() []string {
+	out := make([]string, MarkerCount)
+	copy(out, bucketNames[bMkStart:bHangNoSpace])
+	return out
 }
 
-// Options controls Estimate. Zero values select Claude and DefaultProfile.
+// Options controls Estimate and EstimateCounts. A zero Generation selects Claude.
 type Options struct {
-	Generation    Generation
-	Profile       Profile
-	SplitCJKPunct bool
+	Generation Generation
 }
 
+// ErrInvalidUTF8 is returned by strict entry points when input contains malformed UTF-8.
 var ErrInvalidUTF8 = errors.New("novocab: text is not valid UTF-8")
 
-// Counts contains all internal counters. The default estimate uses 22 fields;
-// MultilingualProfile additionally prices LatMark, and SplitCJKPunct separately
-// prices CJKPunct.
+// Counts holds all 62 raw counters produced by BucketCounts. Estimate prices
+// CJKPunct at the CJK rate, yielding 61 priced coefficients per generation.
 type Counts struct {
-	WS, NL                       int64
-	CJK, Kana, Hang, CJKPunct    int64
-	Num, Caps                    int64
-	Punct, PunctWide, PunctRun   int64
-	Emoji                        int64
-	Word2, Word35, Word68        int64
-	LongChars, Camel, Mark       int64
-	Cyr, LatAcc, Arb, Heb, Other int64
-	LatMark                      int64
+	WS, NL, WSChars, Indent          int64
+	CJK, Kana, Hang                  int64
+	CJKPunct, Fullwidth, CJKPunctStd int64
+	CJKRuns, HangNoSpace             int64
+	Mark, Num                        int64
+	Cyr, Arb, ArbWords, Heb, Other   int64
+	LatChars, LatAcc, LatOther       int64
+	Caps                             int64
+	Word2, Word35, Word68            int64
+	LongChars                        int64
+	Title2, Title35, Title68         int64
+	TitleChars                       int64
+	Acc68, Camel                     int64
+	Emoji                            int64
+	Punct, PunctWide                 int64
+	PunctRun, PunctRun3              int64
+	Underscore, Comma                int64
+	Apostrophe, DashWide             int64
+	Markers                          [MarkerCount]int64
 }
 
 // NamedCount is one stable, display-ready counter entry.
@@ -79,18 +82,14 @@ type NamedCount struct {
 	Count int64
 }
 
-// Named returns all counters in reference-implementation order.
+// Named returns all 62 counters in reference-implementation order.
 func (c Counts) Named() []NamedCount {
-	return []NamedCount{
-		{"ws", c.WS}, {"nl", c.NL}, {"cjk", c.CJK}, {"kana", c.Kana},
-		{"hang", c.Hang}, {"cjkPunct", c.CJKPunct}, {"num", c.Num},
-		{"caps", c.Caps}, {"punct", c.Punct}, {"punctWide", c.PunctWide},
-		{"punctRun", c.PunctRun}, {"emoji", c.Emoji}, {"word2", c.Word2},
-		{"word35", c.Word35}, {"word68", c.Word68}, {"longChars", c.LongChars},
-		{"camel", c.Camel}, {"mark", c.Mark}, {"cyr", c.Cyr},
-		{"latacc", c.LatAcc}, {"arb", c.Arb}, {"heb", c.Heb},
-		{"other", c.Other}, {"latMark", c.LatMark},
+	vals := c.byBucket()
+	out := make([]NamedCount, len(bucketNames))
+	for i, name := range bucketNames {
+		out[i] = NamedCount{Name: name, Count: vals[i]}
 	}
+	return out
 }
 
 type runeRange struct{ lo, hi rune }
@@ -196,18 +195,21 @@ func scriptOf(r rune) script {
 	}
 }
 
+func isASCIILetter(b byte) bool {
+	b |= 'a' - 'A'
+	return b >= 'a' && b <= 'z'
+}
+
 func isCased(r rune) bool {
 	if r < utf8.RuneSelf {
-		r |= 'a' - 'A'
-		return r >= 'a' && r <= 'z'
+		return isASCIILetter(byte(r))
 	}
 	return inSortedRanges(r, unicode16Cased)
 }
 
 func isLetter(r rune) bool {
 	if r < utf8.RuneSelf {
-		r |= 'a' - 'A'
-		return r >= 'a' && r <= 'z'
+		return isASCIILetter(byte(r))
 	}
 	return inSortedRanges(r, unicode16Letter)
 }
@@ -219,11 +221,22 @@ func isUpper(r rune) bool {
 	return inSortedRanges(r, unicode16Upper)
 }
 
+func isMark(r rune) bool {
+	return r >= utf8.RuneSelf && inSortedRanges(r, unicode16NonspacingMark)
+}
+
 func isSpace(r rune) bool {
 	if r < utf8.RuneSelf {
 		return r == ' ' || r >= '\t' && r <= '\r'
 	}
 	return inRanges(r, spaceRanges)
+}
+
+func isHorizontalSpace(r rune) bool {
+	if r == '\n' || r == '\v' || r == '\f' || r == '\r' || r == 0x85 || r == 0x2028 || r == 0x2029 {
+		return false
+	}
+	return isSpace(r)
 }
 
 func isDigit(r rune) bool {
@@ -244,13 +257,6 @@ func isEmojiLike(r rune) bool {
 		return false
 	}
 	return r == 0x200D || inRanges(r, variationRanges) || inRanges(r, emojiRanges) || inRanges(r, symbolRanges)
-}
-
-func foldASCII(r rune) rune {
-	if r >= 'A' && r <= 'Z' {
-		return r + ('a' - 'A')
-	}
-	return r
 }
 
 // BucketCounts performs one left-to-right pass over Unicode code points.
@@ -277,229 +283,185 @@ func bucketCounts(text string, strictUTF8 bool) (Counts, error) {
 	var c Counts
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
-		if isSpace(r) {
-			j := i
-			for j < len(text) {
-				q, qsize := utf8.DecodeRuneInString(text[j:])
-				if !isSpace(q) {
-					break
-				}
-				if q == '\n' {
-					c.NL++
-				}
-				j += qsize
-			}
-			c.WS++
-			i = j
-			continue
+		switch {
+		case isSpace(r):
+			i = scanSpace(text, i, &c)
+		case scriptOf(r) == scriptCJK || scriptOf(r) == scriptCJKPunct:
+			i = scanCJK(text, i, &c)
+		case isMark(r):
+			c.Mark++
+			i += size
+		case isDigit(r):
+			i = scanDigits(text, i, &c)
+		case isLetter(r):
+			i = scanWord(text, i, scriptOf(r), &c)
+		case isEmojiLike(r):
+			c.Emoji++
+			i += size
+		case isPunctRun(r):
+			i = scanPunctRun(text, i, &c)
+		default:
+			countOtherPunct(r, &c)
+			i += size
 		}
+	}
+	return c, nil
+}
 
-		sc := scriptOf(r)
-		if sc == scriptCJK {
+func scanSpace(text string, start int, c *Counts) int {
+	var chars int64
+	sawNL, afterNL := false, false
+	i := start
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !isSpace(r) {
+			break
+		}
+		if r == '\n' {
+			c.NL++
+			sawNL, afterNL = true, false
+		} else if sawNL {
+			afterNL = true
+		}
+		chars++
+		i += size
+	}
+	c.WS++
+	c.WSChars += chars
+	if afterNL {
+		c.Indent++
+	}
+	return i
+}
+
+func scanCJK(text string, start int, c *Counts) int {
+	prev := rune(-1)
+	if start > 0 {
+		prev, _ = utf8.DecodeLastRuneInString(text[:start])
+	}
+	i := start
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if isSpace(r) {
+			break
+		}
+		switch scriptOf(r) {
+		case scriptCJK:
 			switch {
 			case inRanges(r, kanaRanges):
 				c.Kana++
 			case inRanges(r, hangRanges):
 				c.Hang++
+				if !inRanges(prev, hangRanges) && !isHorizontalSpace(prev) {
+					c.HangNoSpace++
+				}
 			default:
 				c.CJK++
 			}
-			i += size
-			continue
-		}
-		if sc == scriptCJKPunct {
+		case scriptCJKPunct:
 			c.CJKPunct++
-			i += size
-			continue
-		}
-		if r >= utf8.RuneSelf && inSortedRanges(r, unicode16NonspacingMark) {
-			c.Mark++
-			i += size
-			continue
-		}
-		if isDigit(r) {
-			j := i
-			length := 0
-			for j < len(text) {
-				q, qsize := utf8.DecodeRuneInString(text[j:])
-				if !isDigit(q) {
-					break
-				}
-				length++
-				j += qsize
+			if r >= 0xFF00 && r <= 0xFFEF {
+				c.Fullwidth++
+			} else if r >= 0x3000 && r <= 0x303F {
+				c.CJKPunctStd++
 			}
-			c.Num += int64((length + 2) / 3)
-			i = j
-			continue
+		default:
+			c.CJKRuns++
+			return i
 		}
-		if isLetter(r) {
-			j := i
-			var length int64
-			asciiWord := true
-			for j < len(text) {
-				if sc == scriptLatin && text[j] < utf8.RuneSelf {
-					ch := text[j]
-					if (ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') {
-						break
-					}
-					length++
-					j++
-					continue
-				}
-				q, qsize := utf8.DecodeRuneInString(text[j:])
-				if !isLetter(q) || scriptOf(q) != sc || sc == scriptLatin && q >= 0x2000 {
-					break
-				}
-				asciiWord = asciiWord && q < utf8.RuneSelf
-				length++
-				j += qsize
-			}
-			if j == i {
-				c.Punct++
-				c.PunctWide++
-				i += size
-				continue
-			}
-			switch sc {
-			case scriptCyrillic:
-				c.Cyr += length
-			case scriptArabic:
-				c.Arb += length
-			case scriptHebrew:
-				c.Heb += length
-			case scriptGreek, scriptThai, scriptDevanagari:
-				c.Other += length
-			default:
-				if asciiWord {
-					countASCIIWord(text[i:j], &c)
-				} else {
-					countLatinWord(text[i:j], &c)
-				}
-			}
-			i = j
-			continue
-		}
-		if isEmojiLike(r) {
-			c.Emoji++
-			i += size
-			continue
-		}
-		if isPunctRun(r) {
-			j := i
-			for j < len(text) {
-				q, qsize := utf8.DecodeRuneInString(text[j:])
-				if !isPunctRun(q) {
-					break
-				}
-				c.Punct++
-				j += qsize
-			}
-			c.PunctRun++
-			i = j
-			continue
-		}
-		c.Punct++
-		if r >= 128 {
-			c.PunctWide++
-		}
+		prev = r
 		i += size
 	}
-	return c, nil
+	c.CJKRuns++
+	return i
 }
 
-func countASCIIWord(word string, c *Counts) {
-	upper := 0
-	hasEI := false
-	var prevLower byte
-	prevUpper := false
-	var camel int64
-	for i := range len(word) {
-		ch := word[i]
-		lower := ch
-		isUpper := ch >= 'A' && ch <= 'Z'
-		if isUpper {
-			lower += 'a' - 'A'
-			upper++
-			if i > 0 && !prevUpper {
-				camel++
+func scanDigits(text string, start int, c *Counts) int {
+	var length int64
+	i := start
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !isDigit(r) {
+			break
+		}
+		length++
+		i += size
+	}
+	c.Num += (length + 2) / 3
+	return i
+}
+
+func scanWord(text string, start int, sc script, c *Counts) int {
+	i := start
+	var length int64
+	for i < len(text) {
+		if sc == scriptLatin && text[i] < utf8.RuneSelf {
+			if !isASCIILetter(text[i]) {
+				break
 			}
+			length++
+			i++
+			continue
 		}
-		if i > 0 && prevLower == 'e' && lower == 'i' {
-			hasEI = true
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !isLetter(r) || scriptOf(r) != sc || sc == scriptLatin && r >= 0x2000 {
+			break
 		}
-		prevLower, prevUpper = lower, isUpper
+		length++
+		i += size
 	}
-	length := len(word)
-	if length >= 6 && hasEI {
-		c.LatMark++
+	if i == start {
+		_, size := utf8.DecodeRuneInString(text[start:])
+		c.Punct++
+		c.PunctWide++
+		return start + size
 	}
-	if length >= 6 && (word[0] == 'k' || word[0] == 'K') {
-		c.LatMark++
-	}
-	last := word[length-1]
-	if last >= 'A' && last <= 'Z' {
-		last += 'a' - 'A'
-	}
-	if length >= 5 && last == 'a' {
-		c.LatMark++
-	}
-	if length >= 5 && last == 'i' {
-		c.LatMark++
-	}
-	if length >= 6 {
-		secondLast := word[length-2]
-		if secondLast >= 'A' && secondLast <= 'Z' {
-			secondLast += 'a' - 'A'
-		}
-		if secondLast == 'e' && last == 'n' {
-			c.LatMark++
-		}
-	}
-	if length >= 2 && upper == length {
-		c.Caps += int64(length)
-		return
-	}
-	countWordLength(length, c)
-	c.Camel += camel
-}
-
-func countWordLength(length int, c *Counts) {
-	switch length {
-	case 1, 2:
-		c.Word2++
-	case 3, 4, 5:
-		c.Word35++
-	case 6, 7, 8:
-		c.Word68++
+	switch sc {
+	case scriptCyrillic:
+		c.Cyr += length
+	case scriptArabic:
+		c.Arb += length
+		c.ArbWords++
+	case scriptHebrew:
+		c.Heb += length
+	case scriptGreek, scriptThai, scriptDevanagari:
+		c.Other += length
 	default:
-		c.LongChars += int64(length)
+		countLatinWord(text[start:i], c)
 	}
+	return i
 }
 
 func countLatinWord(word string, c *Counts) {
-	var first, secondLast, last, prev rune
-	length, cased, upper := 0, 0, 0
-	hashR, hasEI := false, false
-	prevCased, prevUpper := false, false
-	var camel int64
-	for _, r := range word {
-		rCased, rUpper := isCased(r), isUpper(r)
-		if length == 0 {
-			first = r
+	var stackBuf [64]byte
+	folded := append(stackBuf[:0], '^')
+
+	var length, acc, cased, upper, camel int64
+	firstUpper, prevCased, prevUpper := false, false, false
+
+	for pos := 0; pos < len(word); {
+		var rCased, rUpper bool
+		var fb byte
+		if b := word[pos]; b < utf8.RuneSelf {
+			rCased = true
+			rUpper = b >= 'A' && b <= 'Z'
+			fb = b | ('a' - 'A')
+			pos++
 		} else {
-			a, b := foldASCII(prev), foldASCII(r)
-			if b == 'r' && !(a >= 'a' && a <= 'z') {
-				hashR = true
+			r, size := utf8.DecodeRuneInString(word[pos:])
+			rCased, rUpper = isCased(r), isUpper(r)
+			if inRanges(r, latinAccentedRanges) {
+				acc++
+			} else if r >= 0x0250 {
+				c.LatOther++
 			}
-			if a == 'e' && b == 'i' {
-				hasEI = true
-			}
-			if rUpper && prevCased && !prevUpper {
-				camel++
-			}
+			fb = '#'
+			pos += size
 		}
-		if r >= utf8.RuneSelf && inRanges(r, latinAccentedRanges) {
-			c.LatAcc++
+		if length == 0 {
+			firstUpper = rUpper
+		} else if rUpper && prevCased && !prevUpper {
+			camel++
 		}
 		if rCased {
 			cased++
@@ -507,110 +469,121 @@ func countLatinWord(word string, c *Counts) {
 				upper++
 			}
 		}
-		secondLast, last, prev = last, r, r
+		folded = append(folded, fb)
 		prevCased, prevUpper = rCased, rUpper
 		length++
 	}
-	last = foldASCII(last)
-	if hashR {
-		c.LatMark++
-	}
-	if length >= 6 && hasEI {
-		c.LatMark++
-	}
-	if length >= 6 && foldASCII(first) == 'k' {
-		c.LatMark++
-	}
-	if length >= 5 && last == 'a' {
-		c.LatMark++
-	}
-	if length >= 5 && last == 'i' {
-		c.LatMark++
-	}
-	if length >= 6 && foldASCII(secondLast) == 'e' && last == 'n' {
-		c.LatMark++
+	folded = append(folded, '$')
+
+	c.LatAcc += acc
+	c.LatChars += length
+	for idx, m := range markers {
+		if length >= m.minLen && (!m.plain || acc == 0) && bytes.Contains(folded, m.pat) {
+			c.Markers[idx]++
+		}
 	}
 
 	if length >= 2 && cased > 0 && cased == upper {
-		c.Caps += int64(length)
+		c.Caps += length
 		return
 	}
-	countWordLength(length, c)
+	countLatinShape(length, firstUpper, acc > 0, c)
 	c.Camel += camel
 }
 
-type coefficients struct {
-	ws, nl, cjk, kana, hang, num, caps, punct, punctWide, punctRun, emoji float64
-	word2, word35, word68, longChars, camel, mark                         float64
-	cyr, latAcc, arb, heb, other, latMark                                 float64
-}
-
-var defaultCoefficients = map[Generation]coefficients{
-	Claude:       {0.15082, 0.88951, 1.14050, 0.81266, 1.33051, 1.64130, 0.88050, 0.30109, 0.30750, 0.94150, 5.67236, 0.42890, 1.25169, 2.06196, 0.32142, 1.81557, 1.71751, 0.37246, 1.09752, 0.73599, 0.77411, 0.72418, 0},
-	ClaudeLegacy: {0.21966, 1.09437, 1.13777, 0.81275, 1.31089, 1.57510, 0.39795, 0.13921, 0.24288, 0.97765, 4.88216, 0.38281, 0.92090, 1.09653, 0.11396, 1.84319, 1.73718, 0.36422, 1.12890, 0.72180, 0.76283, 0.71339, 0},
-	O200K:        {0.20807, 0.87552, 0.85869, 0.78964, 0.73488, 1.27501, 0.17197, 0.10887, 0, 0.63549, 3.90532, 0.91323, 0.88736, 0.82891, 0.14146, 0.90845, 0.63148, 0.24104, 0.11085, 0.32115, 0.41437, 0.37851, 0},
-	CL100K:       {0.26741, 0.98286, 1.29798, 1.03003, 1.23908, 0.84841, 0.17286, 0.15759, 1.68743, 0.56427, 2.47126, 1.11275, 0.81344, 0.59397, 0.15955, 0.37484, 1.03969, 0.47875, 0.97388, 0.76789, 1.12564, 0.99794, 0},
-	Gemini:       {0.05273, 1.42431, 0.70727, 0.46900, 0.70079, 2.04923, 0.25771, 0.11437, 0.07056, 0.87915, 3.58867, 0.85964, 0.89277, 1.29285, 0.09807, 1.15128, 0.20149, 0.24213, 0.09373, 0.37441, 0.51904, 0.40764, 0},
-}
-
-var multilingualCoefficients = map[Generation]coefficients{
-	Claude:       {0.15082, 0.88951, 1.14310, 0.81086, 1.33073, 1.52637, 0.82205, 0.30109, 0.30750, 0.94150, 5.67236, 0.73601, 1.34254, 1.82737, 0.34596, 0.98601, 1.71420, 0.37274, 0.92756, 0.73575, 0.77437, 0.72405, 3.43702},
-	ClaudeLegacy: {0.21966, 1.09437, 1.13996, 0.81084, 1.31086, 1.47540, 0.38407, 0.13921, 0.24288, 0.97765, 4.88216, 0.59266, 0.84269, 0.98384, 0.17420, 1.05661, 1.73205, 0.36438, 1.11371, 0.72164, 0.76303, 0.71322, 2.70713},
-	O200K:        {0.20807, 0.87552, 0.85058, 0.79129, 0.73318, 1.49297, 0.15776, 0.10887, 0, 0.63549, 3.90532, 0.50323, 0.36867, 1.69633, 0.18338, 0.61205, 0.62055, 0.23960, 0.54693, 0.32059, 0.41248, 0.37746, 1.30142},
-	CL100K:       {0.26741, 0.98286, 1.29043, 1.03156, 1.23761, 1.05524, 0.13703, 0.15759, 1.68743, 0.56427, 2.47126, 0.67849, 0.44266, 1.30123, 0.19689, 0, 1.02896, 0.47736, 1.30033, 0.76736, 1.12379, 0.99686, 2.10752},
-	Gemini:       {0.05273, 1.42431, 0.70238, 0.46972, 0.69969, 2.15797, 0.21536, 0.11437, 0.07056, 0.87915, 3.58867, 0.70466, 0.43391, 1.96863, 0.15664, 0.64534, 0.19169, 0.24137, 0.44270, 0.37394, 0.51788, 0.40679, 1.33791},
-}
-
-type cjkPunctCoefficients struct{ cjk, punct float64 }
-
-var splitCJKCoefficients = map[Generation]cjkPunctCoefficients{
-	Claude: {1.00494, 2.56856}, ClaudeLegacy: {1.01816, 2.39782},
-	O200K: {0.76445, 1.84569}, CL100K: {1.23216, 1.99136}, Gemini: {0.56341, 2.22289},
-}
-
-func resolveCoefficients(opts Options) (Options, coefficients, error) {
-	if opts.Generation == "" {
-		opts.Generation = Claude
-	}
-	if opts.Profile == "" {
-		opts.Profile = DefaultProfile
-	}
-	var table map[Generation]coefficients
-	switch opts.Profile {
-	case DefaultProfile:
-		table = defaultCoefficients
-	case MultilingualProfile:
-		table = multilingualCoefficients
+func countLatinShape(length int64, title, hasAcc bool, c *Counts) {
+	switch {
+	case length <= 2:
+		c.Word2++
+		if title {
+			c.Title2++
+		}
+	case length <= 5:
+		c.Word35++
+		if title {
+			c.Title35++
+		}
+	case length <= 8:
+		c.Word68++
+		if title {
+			c.Title68++
+		}
+		if hasAcc {
+			c.Acc68++
+		}
 	default:
-		return Options{}, coefficients{}, fmt.Errorf("novocab: unknown profile %q", opts.Profile)
+		c.LongChars += length
+		if title {
+			c.TitleChars += length
+		}
 	}
-	coef, ok := table[opts.Generation]
-	if !ok {
-		return Options{}, coefficients{}, fmt.Errorf("novocab: unknown generation %q", opts.Generation)
-	}
-	return opts, coef, nil
 }
 
-func estimateCounts(c Counts, opts Options, coef coefficients) int64 {
+func scanPunctRun(text string, start int, c *Counts) int {
+	var length int64
+	i := start
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !isPunctRun(r) {
+			break
+		}
+		c.Punct++
+		switch r {
+		case '_':
+			c.Underscore++
+		case ',':
+			c.Comma++
+		}
+		length++
+		i += size
+	}
+	c.PunctRun++
+	if length >= 3 {
+		c.PunctRun3++
+	}
+	return i
+}
+
+func countOtherPunct(r rune, c *Counts) {
+	c.Punct++
+	if r >= utf8.RuneSelf {
+		c.PunctWide++
+		if r >= 0x2010 && r <= 0x2015 {
+			c.DashWide++
+		}
+	} else if r == '\'' {
+		c.Apostrophe++
+	}
+}
+
+func resolveCoefficients(opts Options) ([pricedCount]float64, error) {
+	gen := opts.Generation
+	if gen == "" {
+		gen = Claude
+	}
+	coef, ok := coefficients[gen]
+	if !ok {
+		return [pricedCount]float64{}, fmt.Errorf("novocab: unknown generation %q", gen)
+	}
+	return coef, nil
+}
+
+func estimateCounts(c Counts, coef [pricedCount]float64) int64 {
 	if c == (Counts{}) {
 		return 0
 	}
-	total := coef.ws*float64(c.WS) + coef.nl*float64(c.NL) +
-		coef.kana*float64(c.Kana) + coef.hang*float64(c.Hang) +
-		coef.num*float64(c.Num) + coef.caps*float64(c.Caps) +
-		coef.punct*float64(c.Punct-c.PunctWide) + coef.punctWide*float64(c.PunctWide) +
-		coef.punctRun*float64(c.PunctRun) + coef.emoji*float64(c.Emoji) +
-		coef.word2*float64(c.Word2) + coef.word35*float64(c.Word35) +
-		coef.word68*float64(c.Word68) + coef.longChars*float64(c.LongChars) +
-		coef.camel*float64(c.Camel) + coef.mark*float64(c.Mark) +
-		coef.cyr*float64(c.Cyr) + coef.latAcc*float64(c.LatAcc) +
-		coef.arb*float64(c.Arb) + coef.heb*float64(c.Heb) +
-		coef.other*float64(c.Other) + coef.latMark*float64(c.LatMark)
-	if opts.SplitCJKPunct {
-		s := splitCJKCoefficients[opts.Generation]
-		total += s.cjk*float64(c.CJK) + s.punct*float64(c.CJKPunct)
-	} else {
-		total += coef.cjk * float64(c.CJK+c.CJKPunct)
+	vals := c.byBucket()
+	var total float64
+	for i, w := range coef {
+		b := priceOrder[i]
+		n := vals[b]
+		switch b {
+		case bPunct:
+			n -= vals[bPunctWide]
+		case bCJK:
+			n += vals[bCJKPunct]
+		}
+		total += float64(w * float64(n))
 	}
 	return max(int64(1), int64(math.RoundToEven(total)))
 }
@@ -619,11 +592,11 @@ func estimateCounts(c Counts, opts Options, coef coefficients) int64 {
 // produced by BucketCounts. It avoids rescanning text when evaluating multiple
 // generations or when callers also need the raw counters.
 func EstimateCounts(c Counts, opts Options) (int64, error) {
-	opts, coef, err := resolveCoefficients(opts)
+	coef, err := resolveCoefficients(opts)
 	if err != nil {
 		return 0, err
 	}
-	return estimateCounts(c, opts, coef), nil
+	return estimateCounts(c, coef), nil
 }
 
 // Estimate returns an estimated token count for text.
@@ -644,7 +617,7 @@ func estimate(text string, opts Options, strictUTF8 bool) (int64, error) {
 	if text == "" {
 		return 0, nil
 	}
-	opts, coef, err := resolveCoefficients(opts)
+	coef, err := resolveCoefficients(opts)
 	if err != nil {
 		return 0, err
 	}
@@ -652,5 +625,5 @@ func estimate(text string, opts Options, strictUTF8 bool) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return estimateCounts(c, opts, coef), nil
+	return estimateCounts(c, coef), nil
 }
